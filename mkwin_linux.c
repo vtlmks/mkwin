@@ -404,7 +404,7 @@ static uint32_t mkwin_fb_resize_buffer(struct mkwin_window *win, struct mkwin_fr
 			XDestroyImage(buffer->img);
 			img->data = buffer->shm.shmaddr;
 			buffer->img = img;
-			buffer->frame_serial = 0;
+			buffer->valid = 0;
 			return 1;
 
 		}
@@ -426,7 +426,7 @@ static uint32_t mkwin_fb_resize_buffer(struct mkwin_window *win, struct mkwin_fr
 					buffer->img = img;
 					buffer->capacity = capacity;
 					buffer->pixels = (uint32_t *)shm.shmaddr;
-					buffer->frame_serial = 0;
+					buffer->valid = 0;
 					img->data = shm.shmaddr;
 					memset(buffer->pixels, 0, need);
 					return 1;
@@ -468,20 +468,12 @@ static void mkwin_fb_resize(struct mkwin_window *win) {
 
 	}
 
-	if(mkwin_fb_resize_buffer(win, &win->buffers[0])) {
-		if(win->buffers[1].img && !mkwin_fb_resize_buffer(win, &win->buffers[1])) {
-			mkwin_fb_destroy(win, &win->buffers[1].shm, win->buffers[1].img);
-			memset(&win->buffers[1], 0, sizeof(win->buffers[1]));
-
-		}
-
-		win->buffer_index = 0;
-		win->frame_serial = 0;
-		win->pixels = win->buffers[0].pixels;
+	if(mkwin_fb_resize_buffer(win, &win->buffer)) {
+		win->pixels = win->buffer.pixels;
 
 	} else {
-		win->win_w = win->buffers[0].img->width;
-		win->win_h = win->buffers[0].img->height;
+		win->win_w = win->buffer.img->width;
+		win->win_h = win->buffer.img->height;
 
 	}
 }
@@ -618,16 +610,13 @@ MKWIN_API struct mkwin_window *mkwin_open(struct mkwin_window *parent, const cha
 
 	mkwin_register(win);
 	shm_completion_type = XShmGetEventBase(win->dpy) + ShmCompletion;
-	struct mkwin_framebuffer *first = &win->buffers[0];
-	struct mkwin_framebuffer *second = &win->buffers[1];
+	struct mkwin_framebuffer *buffer = &win->buffer;
 
-	if(mkwin_fb_create(win, &first->shm, &first->img, &first->pixels, w, h, &first->capacity)) {
-		if(mkwin_fb_create(win, &second->shm, &second->img, &second->pixels, w, h, &second->capacity)) {
-			win->pixels = first->pixels;
-			mkwin_publish(win);
-			return win;
+	if(mkwin_fb_create(win, &buffer->shm, &buffer->img, &buffer->pixels, w, h, &buffer->capacity)) {
+		win->pixels = buffer->pixels;
+		mkwin_publish(win);
+		return win;
 
-		}
 	}
 
 	mkwin_destroy(win);
@@ -658,11 +647,8 @@ MKWIN_API void mkwin_destroy(struct mkwin_window *win) {
 	drop_free(win);
 	free(win->clip_text);
 
-	for(uint32_t i = 0; i < 2; ++i) {
-		mkwin_fb_wait(win, &win->buffers[i].shm, &win->buffers[i].pending);
-		mkwin_fb_destroy(win, &win->buffers[i].shm, win->buffers[i].img);
-
-	}
+	mkwin_fb_wait(win, &win->buffer.shm, &win->buffer.pending);
+	mkwin_fb_destroy(win, &win->buffer.shm, win->buffer.img);
 	XFreeCursor(win->dpy, win->cursor_default);
 	XFreeCursor(win->dpy, win->cursor_h_resize);
 	XFreeCursor(win->dpy, win->cursor_v_resize);
@@ -838,22 +824,11 @@ MKWIN_API uint32_t mkwin_is_child(struct mkwin_window *win) {
 
 // [=]===^=[ mkwin_begin_frame ]===================================[=]
 MKWIN_API uint32_t mkwin_begin_frame(struct mkwin_window *win) {
-	uint32_t index = win->frame_serial ? win->buffer_index ^ 1u : 0;
-	struct mkwin_framebuffer *buffer = &win->buffers[index];
-
-	if(!buffer->img) {
-		if(!mkwin_fb_create(win, &buffer->shm, &buffer->img, &buffer->pixels, win->win_w, win->win_h, &buffer->capacity)) {
-			index = win->buffer_index;
-			buffer = &win->buffers[index];
-
-		}
-	}
+	struct mkwin_framebuffer *buffer = &win->buffer;
+	uint32_t age = buffer->valid;
 
 	mkwin_fb_wait(win, &buffer->shm, &buffer->pending);
-	++win->frame_serial;
-	uint32_t age = buffer->frame_serial ? (uint32_t)(win->frame_serial - buffer->frame_serial) : 0;
-	buffer->frame_serial = win->frame_serial;
-	win->buffer_index = index;
+	buffer->valid = 1;
 	win->pixels = buffer->pixels;
 	mkwin_publish(win);
 	return age;
@@ -862,7 +837,7 @@ MKWIN_API uint32_t mkwin_begin_frame(struct mkwin_window *win) {
 
 // [=]===^=[ mkwin_present ]=======================================[=]
 MKWIN_API void mkwin_present(struct mkwin_window *win) {
-	struct mkwin_framebuffer *buffer = &win->buffers[win->buffer_index];
+	struct mkwin_framebuffer *buffer = &win->buffer;
 	XShmPutImage(win->dpy, win->win, win->gc, buffer->img, 0, 0, 0, 0, (uint32_t)win->win_w, (uint32_t)win->win_h, True);
 	++buffer->pending;
 	XFlush(win->dpy);
@@ -898,7 +873,7 @@ MKWIN_API void mkwin_present_region(struct mkwin_window *win, int32_t x, int32_t
 
 	}
 
-	struct mkwin_framebuffer *buffer = &win->buffers[win->buffer_index];
+	struct mkwin_framebuffer *buffer = &win->buffer;
 	XShmPutImage(win->dpy, win->win, win->gc, buffer->img, x, y, x, y, (uint32_t)w, (uint32_t)h, True);
 	++buffer->pending;
 	XFlush(win->dpy);
@@ -915,11 +890,10 @@ MKWIN_API void mkwin_sync(struct mkwin_window *win) {
 	XSync(win->dpy, False);
 
 	for(uint32_t i = 0; i < window_count; ++i) {
-		for(uint32_t j = 0; j < 2; ++j) {
-			struct mkwin_framebuffer *buffer = &windows[i]->buffers[j];
-			mkwin_fb_wait(windows[i], &buffer->shm, &buffer->pending);
+		struct mkwin_framebuffer *buffer = &windows[i]->buffer;
 
-		}
+		mkwin_fb_wait(windows[i], &buffer->shm, &buffer->pending);
+
 	}
 }
 
@@ -1754,14 +1728,12 @@ MKWIN_API uint32_t mkwin_poll(struct mkwin_window *win, struct mkwin_event *ev) 
 		XShmCompletionEvent *completion = (XShmCompletionEvent *)&xev;
 
 		for(uint32_t i = 0; i < window_count; ++i) {
-			for(uint32_t j = 0; j < 2; ++j) {
-				struct mkwin_framebuffer *buffer = &windows[i]->buffers[j];
+			struct mkwin_framebuffer *buffer = &windows[i]->buffer;
 
-				if(buffer->img && buffer->shm.shmseg == completion->shmseg) {
-					--buffer->pending;
-					return 1;
+			if(buffer->img && buffer->shm.shmseg == completion->shmseg) {
+				--buffer->pending;
+				return 1;
 
-				}
 			}
 		}
 

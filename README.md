@@ -79,7 +79,7 @@ them whenever a value changes (open, resize, DPI change, buffer acquisition). Pa
 `NULL`) to use the accessors (`mkwin_framebuffer`, `mkwin_size`, `mkwin_scale`)
 exclusively - they are always valid.
 
-On Linux, `mkwin_begin_frame()` alternates two XShm images and waits for completion only when reusing a busy image. It refreshes the published pixel pointer and returns the buffer age: zero for undefined contents, one for the immediately preceding frame, or two for a buffer last used two frames ago. Full redraws can ignore the age; partial redraws must repair changes made since that buffer was last used. `mkwin_present()` and `mkwin_present_region()` submit asynchronously. On Windows, acquisition retains the DIB and returns age one.
+On Linux, `mkwin_begin_frame()` retains one XShm image and waits for outstanding presentation reads before drawing into it again. It refreshes the published pixel pointer and returns zero for undefined contents after creation or resize, or one for retained contents. Redraw fully when the age is zero; partial redraws otherwise update the retained image directly. `mkwin_present()` and `mkwin_present_region()` submit asynchronously. On Windows, acquisition retains the DIB and returns age one.
 
 ## Minimal example
 

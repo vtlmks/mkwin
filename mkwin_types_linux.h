@@ -98,7 +98,7 @@ struct mkwin_framebuffer {
 	size_t capacity;
 	uint32_t *pixels;
 	uint64_t pending;
-	uint64_t frame_serial;
+	uint32_t valid;
 };
 
 // The window handle: OS window, framebuffer, DPI scale, per-window event state,
@@ -119,9 +119,7 @@ struct mkwin_window {
 	XIC xic;
 
 	// Framebuffer (owned).
-	struct mkwin_framebuffer buffers[2];
-	uint32_t buffer_index;
-	uint64_t frame_serial;
+	struct mkwin_framebuffer buffer;
 	uint32_t *pixels;
 	int32_t win_w, win_h;
 	float scale;

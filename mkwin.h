@@ -130,9 +130,10 @@ MKWIN_API void mkwin_destroy(struct mkwin_window *win);
 // ---------------------------------------------------------------------------
 
 MKWIN_API uint32_t *mkwin_framebuffer(struct mkwin_window *win);
-// Acquire a writable framebuffer before drawing and refresh host.out_fb. The returned
-// age is the number of frames since this buffer was last acquired, or zero for undefined
-// contents. Preserve damage history or redraw fully when reusing an older buffer.
+// Acquire the single writable framebuffer before drawing and refresh host.out_fb.
+// Wait for outstanding presentation reads before reusing the pixels. Linux returns
+// zero for undefined contents after creation or resize, or one for retained contents.
+// Windows returns one. Redraw fully when the returned age is zero.
 // Call once per frame, before drawing and any present/present_region calls for that frame.
 MKWIN_API uint32_t mkwin_begin_frame(struct mkwin_window *win);
 MKWIN_API void mkwin_size(struct mkwin_window *win, int32_t *out_w, int32_t *out_h);
