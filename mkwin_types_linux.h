@@ -101,11 +101,23 @@ struct mkwin_framebuffer {
 	uint32_t valid;
 };
 
+struct mkwin_text_input {
+	struct mkwin_text_input *next;
+	uint32_t length;
+	uint32_t offset;
+	uint32_t keysym;
+	uint32_t keymod;
+	int32_t popup_idx;
+	char text[];
+};
+
 // The window handle: OS window, framebuffer, DPI scale, per-window event state,
 // and owned resources. Display-level handles (dpy/screen/root/visual/colormap/
 // depth/atoms/xim) are opened by the first window and copied into every later
 // window on the same connection.
 struct mkwin_window {
+	struct mkwin_text_input *input_head;
+	struct mkwin_text_input *input_tail;
 	Display *dpy;
 	Window root;
 	Window win;

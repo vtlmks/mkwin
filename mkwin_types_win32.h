@@ -66,6 +66,7 @@ struct mkwin_window {
 	HCURSOR cursor_h_resize;
 	HCURSOR cursor_v_resize;
 	uint32_t cursor_active;
+	uint16_t input_surrogate;
 
 	// Relationship / identity.
 	struct mkwin_window *parent;

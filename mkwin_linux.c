@@ -670,6 +670,13 @@ MKWIN_API void mkwin_destroy(struct mkwin_window *win) {
 		}
 	}
 
+	while(win->input_head) {
+		struct mkwin_text_input *input = win->input_head;
+		win->input_head = input->next;
+		free(input);
+
+	}
+
 	free(win);
 }
 
@@ -1119,9 +1126,56 @@ static uint32_t mkwin_deferred_pop(struct mkwin_window *win, struct mkwin_event 
 	return 1;
 }
 
+// [=]===^=[ mkwin_input_chunk ]================================================================[=]
+static uint32_t mkwin_input_chunk(struct mkwin_window *win, struct mkwin_event *event) {
+	struct mkwin_text_input *input = win->input_head;
+
+	if(!input) {
+		return 0;
+
+	}
+
+	uint32_t length = input->length - input->offset;
+	length = length < sizeof(event->text) ? length : sizeof(event->text) - 1;
+
+	while(length && input->offset + length < input->length && ((uint8_t)input->text[input->offset + length] & 0xc0) == 0x80) {
+		--length;
+
+	}
+
+	if(!length && input->offset < input->length) {
+		length = 1;
+
+	}
+
+	event->type = MKWIN_EV_KEY;
+	event->popup_idx = input->popup_idx;
+	event->keysym = input->offset ? 0 : input->keysym;
+	event->keymod = input->keymod;
+	event->text_len = (int32_t)length;
+	memcpy(event->text, input->text + input->offset, length);
+	event->text[length] = '\0';
+	input->offset += length;
+
+	if(input->offset == input->length) {
+		win->input_head = input->next;
+
+		if(!win->input_head) {
+			win->input_tail = NULL;
+
+		}
+
+		free(input);
+
+	}
+
+	return 1;
+
+}
+
 // [=]===^=[ mkwin_pending ]=======================================[=]
 MKWIN_API uint32_t mkwin_pending(struct mkwin_window *win) {
-	if(win->deferred_head != win->deferred_tail) {
+	if(win->input_head || win->deferred_head != win->deferred_tail) {
 		return 1;
 	}
 	if(XEventsQueued(win->dpy, QueuedAlready) > 0) {
@@ -1610,22 +1664,88 @@ static void mkwin_translate_xevent(struct mkwin_window *owner, XEvent *xev, stru
 		} break;
 
 		case KeyPress: {
-			char buf[32];
-			KeySym ks;
-			int32_t len;
+			char local[64];
+			char *text = local;
+			KeySym keysym = NoSymbol;
+			int32_t length = 0;
+
 			if(owner->xic) {
 				Status status;
-				len = Xutf8LookupString(owner->xic, &xev->xkey, buf, sizeof(buf) - 1, &ks, &status);
+				length = Xutf8LookupString(owner->xic, &xev->xkey, local, sizeof(local) - 1, &keysym, &status);
+
+				if(status == XBufferOverflow && length > 0) {
+					text = malloc((size_t)length + 1);
+
+					if(text) {
+						int32_t capacity = length;
+						length = Xutf8LookupString(owner->xic, &xev->xkey, text, capacity, &keysym, &status);
+
+						if(status == XBufferOverflow) {
+							length = 0;
+
+						}
+					} else {
+						length = 0;
+
+					}
+				}
 			} else {
-				len = XLookupString(&xev->xkey, buf, sizeof(buf) - 1, &ks, NULL);
+				char bytes[32];
+				int32_t count = XLookupString(&xev->xkey, bytes, sizeof(bytes), &keysym, NULL);
+
+				for(int32_t i = 0; i < count; ++i) {
+					uint8_t byte = (uint8_t)bytes[i];
+
+					if(byte >= 0x80) {
+						local[length++] = (char)(0xc0 | (byte >> 6));
+						local[length++] = (char)(0x80 | (byte & 0x3f));
+
+					} else {
+						local[length++] = (char)byte;
+
+					}
+				}
 			}
-			buf[len] = '\0';
 
 			ev->type = MKWIN_EV_KEY;
-			ev->keysym = mkwin_translate_keysym(ks);
+			ev->keysym = mkwin_translate_keysym(keysym);
 			ev->keymod = xev->xkey.state;
-			memcpy(ev->text, buf, (uint32_t)(len + 1));
-			ev->text_len = len;
+
+			if(length > 0 && ((uint32_t)length >= sizeof(ev->text) || owner->input_head)) {
+				struct mkwin_text_input *input = malloc(sizeof(*input) + (size_t)length);
+
+				if(input) {
+					input->next = NULL;
+					input->length = (uint32_t)length;
+					input->offset = 0;
+					input->keysym = ev->keysym;
+					input->keymod = ev->keymod;
+					input->popup_idx = ev->popup_idx;
+					memcpy(input->text, text, (size_t)length);
+
+					if(owner->input_tail) {
+						owner->input_tail->next = input;
+
+					} else {
+						owner->input_head = input;
+
+					}
+
+					owner->input_tail = input;
+					mkwin_input_chunk(owner, ev);
+
+				}
+			} else if(length > 0) {
+				memcpy(ev->text, text, (size_t)length);
+				ev->text[length] = '\0';
+				ev->text_len = length;
+
+			}
+
+			if(text != local) {
+				free(text);
+
+			}
 		} break;
 
 		case ClientMessage: {
@@ -1713,7 +1833,7 @@ MKWIN_API uint32_t mkwin_poll(struct mkwin_window *win, struct mkwin_event *ev) 
 	memset(ev, 0, sizeof(*ev));
 	ev->popup_idx = -1;
 
-	if(mkwin_deferred_pop(win, ev)) {
+	if(mkwin_deferred_pop(win, ev) || mkwin_input_chunk(win, ev)) {
 		return 1;
 	}
 

@@ -17,6 +17,26 @@ static uint32_t window_count;
 static uint32_t class_registered;
 static uint32_t glview_class_registered;
 
+// [=]===^=[ mkwin_utf16 ]======================================================================[=]
+static WCHAR *mkwin_utf16(const char *text, uint32_t length) {
+	if(length > INT32_MAX) {
+		return NULL;
+
+	}
+
+	int count = MultiByteToWideChar(CP_UTF8, 0, text, (int32_t)length, NULL, 0);
+	WCHAR *converted = malloc(((size_t)count + 1) * sizeof(*converted));
+
+	if(converted) {
+		MultiByteToWideChar(CP_UTF8, 0, text, (int32_t)length, converted, count);
+		converted[count] = 0;
+
+	}
+
+	return converted;
+
+}
+
 // ---------------------------------------------------------------------------
 // Time
 // ---------------------------------------------------------------------------
@@ -265,7 +285,7 @@ static LRESULT CALLBACK mkwin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	struct mkwin_window *owner = mkwin_find_owner(hwnd, &popup_idx);
 
 	if(!owner) {
-		return DefWindowProcA(hwnd, msg, wp, lp);
+		return DefWindowProcW(hwnd, msg, wp, lp);
 	}
 
 	struct mkwin_event ev;
@@ -425,29 +445,59 @@ static LRESULT CALLBACK mkwin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 		case WM_CHAR: {
 			uint32_t cp = (uint32_t)wp;
-			if(cp >= 32) {
-				ev.type = MKWIN_EV_KEY;
-				ev.keysym = cp < 128 ? cp : 0;
-				ev.keymod = mkwin_get_keymod();
-				if(cp < 0x80) {
-					ev.text[0] = (char)cp;
-					ev.text[1] = '\0';
-					ev.text_len = 1;
-				} else if(cp < 0x800) {
-					ev.text[0] = (char)(0xc0 | (cp >> 6));
-					ev.text[1] = (char)(0x80 | (cp & 0x3f));
-					ev.text[2] = '\0';
-					ev.text_len = 2;
-				} else {
-					ev.text[0] = (char)(0xe0 | (cp >> 12));
-					ev.text[1] = (char)(0x80 | ((cp >> 6) & 0x3f));
-					ev.text[2] = (char)(0x80 | (cp & 0x3f));
-					ev.text[3] = '\0';
-					ev.text_len = 3;
-				}
-				evq_push(owner, &ev);
+
+			if(cp < 32) {
+				return 0;
+
 			}
+
+			WCHAR characters[2];
+			int32_t count = 1;
+
+			if(cp >= 0xd800 && cp <= 0xdbff) {
+				uint16_t previous = owner->input_surrogate;
+				owner->input_surrogate = (uint16_t)cp;
+
+				if(!previous) {
+					return 0;
+
+				}
+
+				characters[0] = 0xfffd;
+
+			} else if(cp >= 0xdc00 && cp <= 0xdfff) {
+				if(owner->input_surrogate) {
+					characters[0] = owner->input_surrogate;
+					characters[1] = (WCHAR)cp;
+					count = 2;
+
+				} else {
+					characters[0] = 0xfffd;
+
+				}
+
+				owner->input_surrogate = 0;
+
+			} else {
+				characters[0] = (WCHAR)cp;
+
+				if(owner->input_surrogate) {
+					characters[0] = 0xfffd;
+					characters[1] = (WCHAR)cp;
+					count = 2;
+					owner->input_surrogate = 0;
+
+				}
+			}
+
+			ev.type = MKWIN_EV_KEY;
+			ev.keysym = cp < 128 ? cp : 0;
+			ev.keymod = mkwin_get_keymod();
+			ev.text_len = WideCharToMultiByte(CP_UTF8, 0, characters, count, ev.text, sizeof(ev.text) - 1, NULL, NULL);
+			ev.text[ev.text_len] = '\0';
+			evq_push(owner, &ev);
 			return 0;
+
 		} break;
 
 		case WM_DROPFILES: {
@@ -503,7 +553,7 @@ static LRESULT CALLBACK mkwin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		default: break;
 	}
 
-	return DefWindowProcA(hwnd, msg, wp, lp);
+	return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 // ---------------------------------------------------------------------------
@@ -540,14 +590,14 @@ static void mkwin_register_class(void) {
 		return;
 	}
 	mkwin_set_dpi_aware();
-	WNDCLASSEXA wc;
+	WNDCLASSEXW wc;
 	memset(&wc, 0, sizeof(wc));
 	wc.cbSize = sizeof(wc);
 	wc.style = CS_OWNDC;
 	wc.lpfnWndProc = mkwin_wndproc;
 	wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
-	wc.lpszClassName = "mkwin";
-	RegisterClassExA(&wc);
+	wc.lpszClassName = L"mkwin";
+	RegisterClassExW(&wc);
 	class_registered = 1;
 }
 
@@ -717,7 +767,16 @@ MKWIN_API struct mkwin_window *mkwin_open(struct mkwin_window *parent, const cha
 	RECT rc = { 0, 0, w, h };
 	AdjustWindowRect(&rc, style, FALSE);
 
-	win->hwnd = CreateWindowExA(exstyle, "mkwin", title, style, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top, owner_hwnd, NULL, GetModuleHandleA(NULL), NULL);
+	WCHAR *wide_title = mkwin_utf16(title, (uint32_t)strlen(title));
+
+	if(!wide_title) {
+		free(win);
+		return NULL;
+
+	}
+
+	win->hwnd = CreateWindowExW(exstyle, L"mkwin", wide_title, style, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top, owner_hwnd, NULL, GetModuleHandleW(NULL), NULL);
+	free(wide_title);
 	if(!win->hwnd) {
 		free(win);
 		return NULL;
@@ -865,7 +924,13 @@ MKWIN_API void mkwin_clear_shape(struct mkwin_window *win) {
 
 // [=]===^=[ mkwin_set_title ]=====================================[=]
 MKWIN_API void mkwin_set_title(struct mkwin_window *win, const char *title) {
-	SetWindowTextA(win->hwnd, title);
+	WCHAR *converted = mkwin_utf16(title, (uint32_t)strlen(title));
+
+	if(converted) {
+		SetWindowTextW(win->hwnd, converted);
+		free(converted);
+
+	}
 }
 
 // [=]===^=[ mkwin_is_child ]======================================[=]
@@ -963,7 +1028,7 @@ MKWIN_API struct mkwin_popup *mkwin_popup_open(struct mkwin_window *parent, int3
 	p->w = w;
 	p->h = h;
 
-	p->hwnd = CreateWindowExA(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, "mkwin", "", WS_POPUP | WS_VISIBLE, x, y, w, h, parent->hwnd, NULL, GetModuleHandleA(NULL), NULL);
+	p->hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"mkwin", L"", WS_POPUP | WS_VISIBLE, x, y, w, h, parent->hwnd, NULL, GetModuleHandleA(NULL), NULL);
 	if(!p->hwnd) {
 		free(p);
 		return NULL;
@@ -1139,52 +1204,79 @@ MKWIN_API uint32_t mkwin_poll(struct mkwin_window *win, struct mkwin_event *ev) 
 // Clipboard
 // ---------------------------------------------------------------------------
 
-// [=]===^=[ mkwin_clipboard_set ]=================================[=]
+// [=]===^=[ mkwin_clipboard_set ]================================================================[=]
 MKWIN_API void mkwin_clipboard_set(struct mkwin_window *win, const char *text, uint32_t len) {
-	if(!OpenClipboard(win->hwnd)) {
-		return;
+	WCHAR *converted = mkwin_utf16(text, len);
+
+	if(converted) {
+		size_t bytes = ((size_t)lstrlenW(converted) + 1) * sizeof(*converted);
+		HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+
+		if(memory) {
+			WCHAR *destination = GlobalLock(memory);
+
+			if(destination) {
+				memcpy(destination, converted, bytes);
+				GlobalUnlock(memory);
+
+				if(OpenClipboard(win->hwnd)) {
+					EmptyClipboard();
+
+					if(SetClipboardData(CF_UNICODETEXT, memory)) {
+						memory = NULL;
+
+					}
+
+					CloseClipboard();
+
+				}
+			}
+
+			if(memory) {
+				GlobalFree(memory);
+
+			}
+		}
+
+		free(converted);
+
 	}
-	EmptyClipboard();
-	HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, len + 1);
-	if(hg) {
-		char *p = (char *)GlobalLock(hg);
-		memcpy(p, text, len);
-		p[len] = '\0';
-		GlobalUnlock(hg);
-		SetClipboardData(CF_TEXT, hg);
-	}
-	CloseClipboard();
 }
 
-// [=]===^=[ mkwin_clipboard_get ]=================================[=]
+// [=]===^=[ mkwin_clipboard_get ]================================================================[=]
 MKWIN_API char *mkwin_clipboard_get(struct mkwin_window *win, uint32_t *out_len) {
 	*out_len = 0;
-	if(!OpenClipboard(win->hwnd)) {
-		return NULL;
-	}
-	HANDLE h = GetClipboardData(CF_TEXT);
-	if(!h) {
+
+	if(OpenClipboard(win->hwnd)) {
+		HANDLE memory = GetClipboardData(CF_UNICODETEXT);
+
+		if(memory) {
+			WCHAR *source = GlobalLock(memory);
+
+			if(source) {
+				int length = WideCharToMultiByte(CP_UTF8, 0, source, -1, NULL, 0, NULL, NULL);
+				char *text = length > 0 ? malloc((size_t)length) : NULL;
+
+				if(text) {
+					WideCharToMultiByte(CP_UTF8, 0, source, -1, text, length, NULL, NULL);
+					*out_len = (uint32_t)length - 1;
+					GlobalUnlock(memory);
+					CloseClipboard();
+					return text;
+
+				}
+
+				GlobalUnlock(memory);
+
+			}
+		}
+
 		CloseClipboard();
-		return NULL;
+
 	}
-	const char *p = (const char *)GlobalLock(h);
-	if(!p) {
-		CloseClipboard();
-		return NULL;
-	}
-	uint32_t len = (uint32_t)strlen(p);
-	char *buf = (char *)malloc(len + 1);
-	if(!buf) {
-		GlobalUnlock(h);
-		CloseClipboard();
-		return NULL;
-	}
-	memcpy(buf, p, len);
-	buf[len] = '\0';
-	GlobalUnlock(h);
-	CloseClipboard();
-	*out_len = len;
-	return buf;
+
+	return NULL;
+
 }
 
 // ---------------------------------------------------------------------------
@@ -1334,7 +1426,7 @@ static LRESULT CALLBACK mkwin_glview_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPA
 	if(msg == WM_ERASEBKGND) {
 		return 1;
 	}
-	return DefWindowProcA(hwnd, msg, wp, lp);
+	return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 // [=]===^=[ mkwin_glview_create ]=================================[=]
@@ -1343,13 +1435,13 @@ MKWIN_API struct mkwin_glview *mkwin_glview_create(struct mkwin_window *win, int
 		return NULL;
 	}
 	if(!glview_class_registered) {
-		WNDCLASSEXA wc;
+		WNDCLASSEXW wc;
 		memset(&wc, 0, sizeof(wc));
 		wc.cbSize = sizeof(wc);
 		wc.style = CS_OWNDC;
 		wc.lpfnWndProc = mkwin_glview_wndproc;
-		wc.lpszClassName = "mkwin_glview";
-		RegisterClassExA(&wc);
+		wc.lpszClassName = L"mkwin_glview";
+		RegisterClassExW(&wc);
 		glview_class_registered = 1;
 	}
 	struct mkwin_glview *view = (struct mkwin_glview *)calloc(1, sizeof(*view));
@@ -1362,7 +1454,7 @@ MKWIN_API struct mkwin_glview *mkwin_glview_create(struct mkwin_window *win, int
 	view->last_w = w;
 	view->last_h = h;
 	view->visible = 1;
-	view->hwnd = CreateWindowExA(0, "mkwin_glview", "", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, x, y, w, h, win->hwnd, NULL, GetModuleHandleA(NULL), NULL);
+	view->hwnd = CreateWindowExW(0, L"mkwin_glview", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, x, y, w, h, win->hwnd, NULL, GetModuleHandleA(NULL), NULL);
 	if(!view->hwnd) {
 		free(view);
 		return NULL;
