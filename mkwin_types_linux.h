@@ -15,11 +15,16 @@
 #include <X11/keysym.h>
 #include <X11/cursorfont.h>
 #include <X11/extensions/XShm.h>
+#include <X11/extensions/sync.h>
 #include <X11/extensions/shape.h>
 #include <sys/shm.h>
 #include <unistd.h>
 #include <poll.h>
 #include <sys/timerfd.h>
+
+#ifdef MKWIN_OPENGL
+#include "mkwin_opengl.h"
+#endif
 
 #ifdef MKWIN_FONT
 #include <ft2build.h>
@@ -49,6 +54,9 @@ struct mkwin_clip_incr {
 
 struct mkwin_atoms {
 	Atom wm_delete;
+	Atom wm_protocols;
+	Atom net_wm_sync_request;
+	Atom net_wm_sync_counter;
 	Atom clipboard;
 	Atom utf8_string;
 	Atom targets;
@@ -67,9 +75,27 @@ struct mkwin_atoms {
 	Atom text_uri_list;
 };
 
+enum mkwin_resize_state {
+	MKWIN_RESIZE_IDLE,
+	MKWIN_RESIZE_REQUESTED,
+	MKWIN_RESIZE_CONFIGURED,
+	MKWIN_RESIZE_PRESENTED,
+};
+
+struct mkwin_motif_hints {
+	unsigned long flags;
+	unsigned long functions;
+	unsigned long decorations;
+	long input_mode;
+	unsigned long status;
+};
+
 // An override-redirect overlay (menu/tooltip/dropdown); mkwin owns the X window
 // and its shared-memory framebuffer.
 struct mkwin_popup {
+#ifdef MKWIN_OPENGL
+	struct mkwin_gl_surface gl;
+#endif
 	struct mkwin_window *parent;
 	Window xwin;
 	XShmSegmentInfo shm;
@@ -116,6 +142,9 @@ struct mkwin_text_input {
 // depth/atoms/xim) are opened by the first window and copied into every later
 // window on the same connection.
 struct mkwin_window {
+#ifdef MKWIN_OPENGL
+	struct mkwin_gl_surface gl;
+#endif
 	struct mkwin_text_input *input_head;
 	struct mkwin_text_input *input_tail;
 	Display *dpy;
@@ -127,6 +156,10 @@ struct mkwin_window {
 	Colormap colormap;
 	uint32_t depth;
 	struct mkwin_atoms atoms;
+	XSyncCounter resize_counter;
+	XSyncValue resize_value;
+	uint32_t resize_state;
+	uint64_t resize_deadline;
 	XIM xim;
 	XIC xic;
 

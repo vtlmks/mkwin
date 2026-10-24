@@ -81,6 +81,20 @@ exclusively - they are always valid.
 
 On Linux, `mkwin_begin_frame()` retains one XShm image and waits for outstanding presentation reads before drawing into it again. It refreshes the published pixel pointer and returns zero for undefined contents after creation or resize, or one for retained contents. Redraw fully when the age is zero; partial redraws otherwise update the retained image directly. `mkwin_present()` and `mkwin_present_region()` submit asynchronously. On Windows, acquisition retains the DIB and returns age one.
 
+Define `MKWIN_OPENGL` and link `-lGL` on Linux or `-lopengl32` on Windows to include the OpenGL presenter and select it by default. `MKWIN_PRESENT=software` selects XShm/GDI; builds without `MKWIN_OPENGL` also use XShm/GDI. The presenter owns ordinary CPU framebuffers and GLX/WGL contexts for windows and popups, uploads damaged regions into retained textures at flush, and restores the caller's GL context after each operation. Call `mkwin_flush()` after all `mkwin_present()`/`mkwin_present_region()` calls for a frame: it uploads the recorded damage, draws the texture and swaps once. CPU pixels remain in use until that call returns. Acquisition returns zero after creation/resize and one otherwise. `mkwin_sync()` commits pending frames and waits for GPU processing, including live popups, without waiting for compositor display or scanout.
+
+`MKWIN_OPENGL_PRESENT` in the window creation flags explicitly requests the OpenGL presenter. A host renderer can draw into the retained texture in the presentation context and mark `gpu_frame` to skip CPU pixel uploads for that frame. The host must finish its drawing, restore presentation GL state, and release its context binding before flushing presentation. mkgui uses this path for `MKGUI_RENDER=gpu`.
+
+The default swap interval is zero to avoid a refresh wait during resize; set `MKWIN_SWAP_INTERVAL=1` for synchronized swaps. Full-frame uploads use a pixel-unpack buffer with orphaned storage; `MKWIN_GL_UPLOAD=direct` selects client-memory uploads instead. Partial uploads use client memory in either mode. The presenter requires OpenGL 3.3 core. GLX/WGL explicitly request that profile, and presentation uses a shader and fullscreen triangle.
+
+Under Wine, the first swap after a resize realizes the new native drawable extent. The presenter redraws after that swap so the resized frame covers the complete client area; ordinary frames and native Windows retain one swap. Wine uses swap interval zero even when `MKWIN_SWAP_INTERVAL=1` is requested, because synchronized swaps display the preceding frame on these surfaces. The override emits a diagnostic.
+
+On X11, managed windows advertise `_NET_WM_SYNC_REQUEST` and an XSync counter. Resize acknowledgments follow presentation of the matching repaint, including completion of GL rendering. This lets the window manager keep its resize frame and the client image together. Ordinary frames do not wait for the GPU through this protocol.
+
+If a sync request has no following configure event for 16 ms, the event pump queries the current drawable geometry and requests a repaint. This handles Xfwm resize reversals that return to the already applied size and produce no configure event. Queued events are processed first; the counter advances after the recovered repaint is presented.
+
+Set `MKWIN_RESIZE_LOG=/tmp/mkgui-resize.log` to append an X11 resize trace. It records monotonic timestamps, window IDs, minimum sizes, sync requests, configure events, presentation, acknowledgments, and the active GL path. Logging is disabled when the variable is unset.
+
 ## Minimal example
 
 ```c

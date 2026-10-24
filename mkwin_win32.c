@@ -16,6 +16,13 @@ static struct mkwin_window *windows[MKWIN_MAX_WINDOWS];
 static uint32_t window_count;
 static uint32_t class_registered;
 static uint32_t glview_class_registered;
+#ifdef MKWIN_OPENGL
+static uint32_t presenter_class_registered;
+#endif
+
+#ifdef MKWIN_OPENGL
+#include "mkwin_opengl.c"
+#endif
 
 // [=]===^=[ mkwin_utf16 ]======================================================================[=]
 static WCHAR *mkwin_utf16(const char *text, uint32_t length) {
@@ -210,11 +217,30 @@ static void mkwin_fb_destroy_dib(HDC *hdc_mem, HBITMAP *hbmp, HBITMAP *hbmp_old)
 static void mkwin_fb_resize(struct mkwin_window *win) {
 	if(win->win_w <= 0 || win->win_h <= 0) {
 		return;
+
 	}
+#ifdef MKWIN_OPENGL
+
+	if(win->gl.context) {
+		SetWindowPos(win->gl.window, NULL, 0, 0, win->win_w, win->win_h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+
+		if(!mkwin_gl_resize(&win->gl, win->win_w, win->win_h)) {
+			win->win_w = win->gl.width;
+			win->win_h = win->gl.height;
+
+		}
+
+		win->pixels = win->gl.pixels;
+		return;
+
+	}
+#endif
+
 	mkwin_fb_destroy_dib(&win->hdc_mem, &win->hbmp, &win->hbmp_old);
 	HDC hdc = GetDC(win->hwnd);
 	mkwin_fb_create_dib(hdc, &win->hdc_mem, &win->hbmp, &win->hbmp_old, &win->pixels, win->win_w, win->win_h);
 	ReleaseDC(win->hwnd, hdc);
+
 }
 
 // ---------------------------------------------------------------------------
@@ -742,26 +768,80 @@ static float mkwin_detect_scale(struct mkwin_window *win) {
 // Window lifecycle
 // ---------------------------------------------------------------------------
 
+#ifdef MKWIN_OPENGL
+
+// [=]===^=[ mkwin_presenter_wndproc ]========================================================[=]
+static LRESULT CALLBACK mkwin_presenter_wndproc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
+	if(message == WM_NCHITTEST) {
+		return HTTRANSPARENT;
+
+	}
+
+	if(message == WM_ERASEBKGND) {
+		return 1;
+
+	}
+
+	if(message == WM_PAINT) {
+		PAINTSTRUCT paint;
+		BeginPaint(hwnd, &paint);
+		EndPaint(hwnd, &paint);
+		InvalidateRect(GetParent(hwnd), NULL, FALSE);
+		return 0;
+
+	}
+
+	return DefWindowProcW(hwnd, message, wp, lp);
+
+}
+
+#endif
+
 // [=]===^=[ mkwin_open ]==========================================[=]
-// parent != NULL makes a transient/dialog owned by that window.
 MKWIN_API struct mkwin_window *mkwin_open(struct mkwin_window *parent, const char *title, int32_t w, int32_t h, uint32_t flags, const char *app_class, struct mkwin_host *host) {
+	char *present = getenv("MKWIN_PRESENT");
+	uint32_t use_opengl = (flags & MKWIN_OPENGL_PRESENT) || (present && strcmp(present, "opengl") == 0);
+
+#ifdef MKWIN_OPENGL
+	if(!present) {
+		use_opengl = 1;
+
+	}
+#endif
+
+#ifndef MKWIN_OPENGL
+
+	if(use_opengl) {
+		fprintf(stderr, "mkwin: OpenGL presentation requires MKWIN_OPENGL at build time\n");
+		return NULL;
+
+	}
+#endif
+
 	struct mkwin_window *win = (struct mkwin_window *)calloc(1, sizeof(*win));
+
 	if(!win) {
 		return NULL;
+
 	}
+
 	if(host) {
 		win->host = *host;
+
 	}
+
 	win->parent = parent;
 	win->is_child = parent ? 1 : 0;
 	win->undecorated = (flags & MKWIN_UNDECORATED) ? 1 : 0;
+
 	if(app_class && app_class[0]) {
 		strncpy(win->app_class, app_class, sizeof(win->app_class) - 1);
+
 	}
 
 	mkwin_register_class();
 
-	DWORD style = (flags & MKWIN_UNDECORATED) ? WS_POPUP : WS_OVERLAPPEDWINDOW;
+	DWORD style = ((flags & MKWIN_UNDECORATED) ? WS_POPUP : WS_OVERLAPPEDWINDOW) | WS_CLIPCHILDREN;
 	DWORD exstyle = (flags & MKWIN_UNDECORATED) ? WS_EX_APPWINDOW : 0;
 	HWND owner_hwnd = (parent && !(flags & MKWIN_UNDECORATED)) ? parent->hwnd : NULL;
 	RECT rc = { 0, 0, w, h };
@@ -777,18 +857,66 @@ MKWIN_API struct mkwin_window *mkwin_open(struct mkwin_window *parent, const cha
 
 	win->hwnd = CreateWindowExW(exstyle, L"mkwin", wide_title, style, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top, owner_hwnd, NULL, GetModuleHandleW(NULL), NULL);
 	free(wide_title);
+
 	if(!win->hwnd) {
 		free(win);
 		return NULL;
+
 	}
+
 	win->parent_hwnd = parent ? parent->hwnd : NULL;
 
 	win->win_w = w;
 	win->win_h = h;
 
-	HDC hdc = GetDC(win->hwnd);
-	mkwin_fb_create_dib(hdc, &win->hdc_mem, &win->hbmp, &win->hbmp_old, &win->pixels, w, h);
-	ReleaseDC(win->hwnd, hdc);
+#ifdef MKWIN_OPENGL
+
+	if(use_opengl) {
+		if(!presenter_class_registered) {
+			WNDCLASSEXW presenter_class = { .cbSize = sizeof(presenter_class), .style = CS_OWNDC, .lpfnWndProc = mkwin_presenter_wndproc, .lpszClassName = L"mkwin_presenter" };
+
+			if(RegisterClassExW(&presenter_class)) {
+				presenter_class_registered = 1;
+
+			} else {
+				fprintf(stderr, "mkwin: cannot register OpenGL presentation class\n");
+				DestroyWindow(win->hwnd);
+				free(win);
+				return NULL;
+
+			}
+		}
+
+		win->gl.window = CreateWindowExW(0, L"mkwin_presenter", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, 0, 0, w, h, win->hwnd, NULL, GetModuleHandleW(NULL), NULL);
+
+		if(win->gl.window) {
+			if(mkwin_gl_create(&win->gl, w, h)) {
+				win->pixels = win->gl.pixels;
+
+			} else {
+				DestroyWindow(win->hwnd);
+				free(win);
+				return NULL;
+
+			}
+
+		} else {
+			fprintf(stderr, "mkwin: cannot create OpenGL presentation child\n");
+			DestroyWindow(win->hwnd);
+			free(win);
+			return NULL;
+
+		}
+
+	}
+#endif
+
+	if(!use_opengl) {
+		HDC hdc = GetDC(win->hwnd);
+		mkwin_fb_create_dib(hdc, &win->hdc_mem, &win->hbmp, &win->hbmp_old, &win->pixels, w, h);
+		ReleaseDC(win->hwnd, hdc);
+
+	}
 
 	win->cursor_default = LoadCursorA(NULL, IDC_ARROW);
 	win->cursor_h_resize = LoadCursorA(NULL, IDC_SIZEWE);
@@ -800,6 +928,7 @@ MKWIN_API struct mkwin_window *mkwin_open(struct mkwin_window *parent, const cha
 	mkwin_register(win);
 	mkwin_publish(win);
 	return win;
+
 }
 
 // [=]===^=[ mkwin_map ]===========================================[=]
@@ -815,14 +944,26 @@ MKWIN_API void mkwin_unmap(struct mkwin_window *win) {
 
 // [=]===^=[ mkwin_destroy ]=======================================[=]
 MKWIN_API void mkwin_destroy(struct mkwin_window *win) {
+	while(win->popup_count) {
+		mkwin_popup_close(win->popups[win->popup_count - 1]);
+
+	}
+
 	drop_free(win);
+#ifdef MKWIN_OPENGL
+	mkwin_gl_destroy(&win->gl);
+#endif
 	mkwin_fb_destroy_dib(&win->hdc_mem, &win->hbmp, &win->hbmp_old);
+
 	if(win->hwnd) {
 		DestroyWindow(win->hwnd);
 		win->hwnd = NULL;
+
 	}
+
 	mkwin_unregister(win);
 	free(win);
+
 }
 
 // [=]===^=[ mkwin_set_cursor ]====================================[=]
@@ -858,6 +999,7 @@ MKWIN_API void mkwin_resize(struct mkwin_window *win, int32_t w, int32_t h) {
 	DWORD style = win->undecorated ? WS_POPUP : WS_OVERLAPPEDWINDOW;
 	AdjustWindowRect(&rc, style, FALSE);
 	SetWindowPos(win->hwnd, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+
 }
 
 // [=]===^=[ mkwin_move ]==========================================[=]
@@ -956,6 +1098,16 @@ static void mkwin_blit_exclude_glviews(struct mkwin_window *win, HDC hdc) {
 
 // [=]===^=[ mkwin_begin_frame ]===================================[=]
 MKWIN_API uint32_t mkwin_begin_frame(struct mkwin_window *win) {
+#ifdef MKWIN_OPENGL
+	if(win->gl.context) {
+		uint32_t age = win->gl.valid;
+		win->gl.valid = 1;
+		mkwin_publish(win);
+		return age;
+
+	}
+#endif
+
 	(void)win;
 	GdiFlush();
 	return 1;
@@ -964,11 +1116,20 @@ MKWIN_API uint32_t mkwin_begin_frame(struct mkwin_window *win) {
 
 // [=]===^=[ mkwin_present ]=======================================[=]
 MKWIN_API void mkwin_present(struct mkwin_window *win) {
+#ifdef MKWIN_OPENGL
+	if(win->gl.context) {
+		mkwin_gl_damage(&win->gl, 0, 0, win->win_w, win->win_h);
+		return;
+
+	}
+#endif
+
 	HDC hdc = GetDC(win->hwnd);
 	SelectClipRgn(hdc, NULL);
 	mkwin_blit_exclude_glviews(win, hdc);
 	BitBlt(hdc, 0, 0, win->win_w, win->win_h, win->hdc_mem, 0, 0, SRCCOPY);
 	ReleaseDC(win->hwnd, hdc);
+
 }
 
 // [=]===^=[ mkwin_present_region ]================================[=]
@@ -976,37 +1137,77 @@ MKWIN_API void mkwin_present_region(struct mkwin_window *win, int32_t x, int32_t
 	if(x < 0) {
 		w += x;
 		x = 0;
+
 	}
+
 	if(y < 0) {
 		h += y;
 		y = 0;
+
 	}
+
 	if(x + w > win->win_w) {
 		w = win->win_w - x;
+
 	}
+
 	if(y + h > win->win_h) {
 		h = win->win_h - y;
+
 	}
+
 	if(w <= 0 || h <= 0) {
 		return;
+
 	}
+#ifdef MKWIN_OPENGL
+
+	if(win->gl.context) {
+		mkwin_gl_damage(&win->gl, x, y, w, h);
+		return;
+
+	}
+#endif
+
 	HDC hdc = GetDC(win->hwnd);
 	SelectClipRgn(hdc, NULL);
 	mkwin_blit_exclude_glviews(win, hdc);
 	BitBlt(hdc, x, y, w, h, win->hdc_mem, x, y, SRCCOPY);
 	ReleaseDC(win->hwnd, hdc);
+
 }
 
 // [=]===^=[ mkwin_flush ]=========================================[=]
 MKWIN_API void mkwin_flush(struct mkwin_window *win) {
+#ifdef MKWIN_OPENGL
+	if(win->gl.context) {
+		mkwin_gl_flush(&win->gl);
+		return;
+
+	}
+#endif
+
 	(void)win;
 	GdiFlush();
+
 }
 
-// [=]===^=[ mkwin_sync ]==========================================[=]
-// Win32 presentation is synchronous; nothing to wait for.
+// [=]===^=[ mkwin_sync ]=====================================================================[=]
 MKWIN_API void mkwin_sync(struct mkwin_window *win) {
+#ifdef MKWIN_OPENGL
+	for(uint32_t i = 0; i < window_count; ++i) {
+		mkwin_gl_finish(&windows[i]->gl);
+
+		for(uint32_t popup = 0; popup < windows[i]->popup_count; ++popup) {
+			mkwin_gl_finish(&windows[i]->popups[popup]->gl);
+
+		}
+	}
+#endif
+
 	(void)win;
+	GdiFlush();
+
 }
 
 // ---------------------------------------------------------------------------
@@ -1017,11 +1218,16 @@ MKWIN_API void mkwin_sync(struct mkwin_window *win) {
 MKWIN_API struct mkwin_popup *mkwin_popup_open(struct mkwin_window *parent, int32_t x, int32_t y, int32_t w, int32_t h) {
 	if(parent->popup_count >= MKWIN_MAX_POPUPS) {
 		return NULL;
+
 	}
+
 	struct mkwin_popup *p = (struct mkwin_popup *)calloc(1, sizeof(*p));
+
 	if(!p) {
 		return NULL;
+
 	}
+
 	p->parent = parent;
 	p->x = x;
 	p->y = y;
@@ -1029,17 +1235,44 @@ MKWIN_API struct mkwin_popup *mkwin_popup_open(struct mkwin_window *parent, int3
 	p->h = h;
 
 	p->hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"mkwin", L"", WS_POPUP | WS_VISIBLE, x, y, w, h, parent->hwnd, NULL, GetModuleHandleA(NULL), NULL);
+
 	if(!p->hwnd) {
 		free(p);
 		return NULL;
+
 	}
 
 	HDC hdc = GetDC(p->hwnd);
-	mkwin_fb_create_dib(hdc, &p->hdc_mem, &p->hbmp, &p->hbmp_old, &p->pixels, w, h);
+#ifdef MKWIN_OPENGL
+
+	if(parent->gl.context) {
+		p->gl.window = p->hwnd;
+
+		if(mkwin_gl_create(&p->gl, w, h)) {
+			p->pixels = p->gl.pixels;
+
+		} else {
+			ReleaseDC(p->hwnd, hdc);
+			DestroyWindow(p->hwnd);
+			free(p);
+			return NULL;
+
+		}
+
+	} else {
+#endif
+		mkwin_fb_create_dib(hdc, &p->hdc_mem, &p->hbmp, &p->hbmp_old, &p->pixels, w, h);
+
+#ifdef MKWIN_OPENGL
+
+	}
+#endif
+
 	ReleaseDC(p->hwnd, hdc);
 
 	parent->popups[parent->popup_count++] = p;
 	return p;
+
 }
 
 // [=]===^=[ mkwin_popup_framebuffer ]=============================[=]
@@ -1049,29 +1282,50 @@ MKWIN_API uint32_t *mkwin_popup_framebuffer(struct mkwin_popup *popup) {
 
 // [=]===^=[ mkwin_popup_present ]=================================[=]
 MKWIN_API void mkwin_popup_present(struct mkwin_popup *popup) {
+#ifdef MKWIN_OPENGL
+	if(popup->gl.context) {
+		mkwin_gl_damage(&popup->gl, 0, 0, popup->w, popup->h);
+		mkwin_gl_flush(&popup->gl);
+		return;
+
+	}
+#endif
+
 	HDC hdc = GetDC(popup->hwnd);
 	BitBlt(hdc, 0, 0, popup->w, popup->h, popup->hdc_mem, 0, 0, SRCCOPY);
 	ReleaseDC(popup->hwnd, hdc);
+
 }
 
 // [=]===^=[ mkwin_popup_close ]===================================[=]
 MKWIN_API void mkwin_popup_close(struct mkwin_popup *popup) {
+#ifdef MKWIN_OPENGL
+	mkwin_gl_destroy(&popup->gl);
+#endif
 	struct mkwin_window *parent = popup->parent;
 	mkwin_fb_destroy_dib(&popup->hdc_mem, &popup->hbmp, &popup->hbmp_old);
+
 	if(popup->hwnd) {
 		DestroyWindow(popup->hwnd);
 		popup->hwnd = NULL;
+
 	}
+
 	for(uint32_t i = 0; i < parent->popup_count; ++i) {
 		if(parent->popups[i] == popup) {
 			for(uint32_t j = i; j + 1 < parent->popup_count; ++j) {
 				parent->popups[j] = parent->popups[j + 1];
+
 			}
+
 			--parent->popup_count;
 			break;
+
 		}
 	}
+
 	free(popup);
+
 }
 
 // ---------------------------------------------------------------------------
@@ -1433,7 +1687,9 @@ static LRESULT CALLBACK mkwin_glview_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPA
 MKWIN_API struct mkwin_glview *mkwin_glview_create(struct mkwin_window *win, int32_t x, int32_t y, int32_t w, int32_t h) {
 	if(win->glview_count >= MKWIN_MAX_GLVIEWS) {
 		return NULL;
+
 	}
+
 	if(!glview_class_registered) {
 		WNDCLASSEXW wc;
 		memset(&wc, 0, sizeof(wc));
@@ -1443,11 +1699,16 @@ MKWIN_API struct mkwin_glview *mkwin_glview_create(struct mkwin_window *win, int
 		wc.lpszClassName = L"mkwin_glview";
 		RegisterClassExW(&wc);
 		glview_class_registered = 1;
+
 	}
+
 	struct mkwin_glview *view = (struct mkwin_glview *)calloc(1, sizeof(*view));
+
 	if(!view) {
 		return NULL;
+
 	}
+
 	view->win = win;
 	view->last_x = x;
 	view->last_y = y;
@@ -1455,12 +1716,17 @@ MKWIN_API struct mkwin_glview *mkwin_glview_create(struct mkwin_window *win, int
 	view->last_h = h;
 	view->visible = 1;
 	view->hwnd = CreateWindowExW(0, L"mkwin_glview", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, x, y, w, h, win->hwnd, NULL, GetModuleHandleA(NULL), NULL);
+
 	if(!view->hwnd) {
 		free(view);
 		return NULL;
+
 	}
+
+	SetWindowPos(view->hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 	win->glviews[win->glview_count++] = view;
 	return view;
+
 }
 
 // [=]===^=[ mkwin_glview_handle ]=================================[=]

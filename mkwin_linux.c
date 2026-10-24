@@ -18,6 +18,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
+#include <stdarg.h>
+#include <inttypes.h>
 
 // ---------------------------------------------------------------------------
 // Library state
@@ -33,6 +35,11 @@ static int shm_completion_type;
 // Extra descriptors folded into mkwin_wait beside the X connection (host timers).
 static int32_t wait_fds[MKWIN_MAX_WAIT_FDS];
 static uint32_t wait_fd_count;
+static FILE *resize_log;
+
+#ifdef MKWIN_OPENGL
+#include "mkwin_opengl.c"
+#endif
 
 // ---------------------------------------------------------------------------
 // Time
@@ -53,6 +60,26 @@ MKWIN_API uint64_t mkwin_now_ns(void) {
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+// [=]===^=[ mkwin_resize_trace ]==============================================================[=]
+__attribute__((format(printf, 2, 3)))
+static void mkwin_resize_trace(struct mkwin_window *win, char *format, ...) {
+	if(resize_log) {
+		char *states[] = { "idle", "requested", "configured", "presented" };
+		uint64_t value = (uint64_t)(uint32_t)XSyncValueHigh32(win->resize_value) << 32 | XSyncValueLow32(win->resize_value);
+		va_list arguments;
+
+		fprintf(resize_log, "t=%" PRIu64 " pid=%ld window=0x%lx state=%s value=%" PRIu64 " size=%dx%d ", mkwin_now_ns(), (long)getpid(), win->win, states[win->resize_state], value, win->win_w, win->win_h);
+#ifdef MKWIN_OPENGL
+		fprintf(resize_log, "gl=%d.%d gpu=%u surface=%dx%d texture=%dx%d ", win->gl.version_major, win->gl.version_minor, win->gl.gpu_frame, win->gl.width, win->gl.height, win->gl.texture_w, win->gl.texture_h);
+#endif
+		va_start(arguments, format);
+		vfprintf(resize_log, format, arguments);
+		va_end(arguments);
+		fputc('\n', resize_log);
+
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -94,6 +121,20 @@ static void mkwin_publish(struct mkwin_window *win) {
 	}
 	if(win->host.out_scale) {
 		*win->host.out_scale = win->scale;
+	}
+}
+
+// [=]===^=[ mkwin_resize_acknowledge ]=======================================================[=]
+static void mkwin_resize_acknowledge(struct mkwin_window *win) {
+	if(win->resize_state == MKWIN_RESIZE_PRESENTED) {
+		mkwin_resize_trace(win, "ack begin");
+#ifdef MKWIN_OPENGL
+		mkwin_gl_finish(&win->gl);
+#endif
+		XSyncSetCounter(win->dpy, win->resize_counter, win->resize_value);
+		mkwin_resize_trace(win, "ack queued");
+		win->resize_state = MKWIN_RESIZE_IDLE;
+
 	}
 }
 
@@ -468,6 +509,21 @@ static void mkwin_fb_resize(struct mkwin_window *win) {
 
 	}
 
+#ifdef MKWIN_OPENGL
+
+	if(win->gl.context) {
+		if(!mkwin_gl_resize(&win->gl, win->win_w, win->win_h)) {
+			win->win_w = win->gl.width;
+			win->win_h = win->gl.height;
+
+		}
+
+		win->pixels = win->gl.pixels;
+		return;
+
+	}
+#endif
+
 	if(mkwin_fb_resize_buffer(win, &win->buffer)) {
 		win->pixels = win->buffer.pixels;
 
@@ -483,43 +539,74 @@ static void mkwin_fb_resize(struct mkwin_window *win) {
 // ---------------------------------------------------------------------------
 
 // [=]===^=[ mkwin_open ]==========================================[=]
-// The first window on the process opens and owns the shared Display, visual,
-// colormap, atoms and input method; every later window copies those handles.
-// parent != NULL makes a transient/dialog of that window.
 MKWIN_API struct mkwin_window *mkwin_open(struct mkwin_window *parent, const char *title, int32_t w, int32_t h, uint32_t flags, const char *app_class, struct mkwin_host *host) {
+	char *present = getenv("MKWIN_PRESENT");
+	uint32_t use_opengl = (flags & MKWIN_OPENGL_PRESENT) || (present && strcmp(present, "opengl") == 0);
+
+#ifdef MKWIN_OPENGL
+	if(!present) {
+		use_opengl = 1;
+
+	}
+#endif
+
+#ifndef MKWIN_OPENGL
+
+	if(use_opengl) {
+		fprintf(stderr, "mkwin: OpenGL presentation requires MKWIN_OPENGL at build time\n");
+		return NULL;
+
+	}
+#endif
+
 	struct mkwin_window *win = (struct mkwin_window *)calloc(1, sizeof(*win));
+
 	if(!win) {
 		return NULL;
+
 	}
+
 	if(host) {
 		win->host = *host;
+
 	}
+
 	win->parent = parent;
 	win->is_child = parent ? 1 : 0;
+
 	if(app_class && app_class[0]) {
 		strncpy(win->app_class, app_class, sizeof(win->app_class) - 1);
+
 	}
 
 	if(window_count == 0) {
 		win->dpy = XOpenDisplay(NULL);
+
 		if(!win->dpy) {
 			free(win);
 			return NULL;
+
 		}
+
 		win->screen = DefaultScreen(win->dpy);
 		win->root = RootWindow(win->dpy, win->screen);
 
 		XVisualInfo vinfo;
+
 		if(XMatchVisualInfo(win->dpy, win->screen, 32, TrueColor, &vinfo)) {
 			win->visual = vinfo.visual;
 			win->depth = 32;
+
 		} else {
 			win->visual = DefaultVisual(win->dpy, win->screen);
 			win->depth = (uint32_t)DefaultDepth(win->dpy, win->screen);
+
 		}
-		win->colormap = XCreateColormap(win->dpy, win->root, win->visual, AllocNone);
 
 		win->atoms.wm_delete = XInternAtom(win->dpy, "WM_DELETE_WINDOW", False);
+		win->atoms.wm_protocols = XInternAtom(win->dpy, "WM_PROTOCOLS", False);
+		win->atoms.net_wm_sync_request = XInternAtom(win->dpy, "_NET_WM_SYNC_REQUEST", False);
+		win->atoms.net_wm_sync_counter = XInternAtom(win->dpy, "_NET_WM_SYNC_REQUEST_COUNTER", False);
 		win->atoms.clipboard = XInternAtom(win->dpy, "CLIPBOARD", False);
 		win->atoms.utf8_string = XInternAtom(win->dpy, "UTF8_STRING", False);
 		win->atoms.targets = XInternAtom(win->dpy, "TARGETS", False);
@@ -538,17 +625,52 @@ MKWIN_API struct mkwin_window *mkwin_open(struct mkwin_window *parent, const cha
 		win->atoms.text_uri_list = XInternAtom(win->dpy, "text/uri-list", False);
 
 		win->xim = XOpenIM(win->dpy, NULL, NULL, NULL);
+
 	} else {
 		struct mkwin_window *share = windows[0];
 		win->dpy = share->dpy;
 		win->screen = share->screen;
 		win->root = share->root;
 		win->visual = share->visual;
-		win->colormap = share->colormap;
 		win->depth = share->depth;
 		win->atoms = share->atoms;
 		win->xim = share->xim;
+
 	}
+
+#ifdef MKWIN_OPENGL
+
+	if(use_opengl) {
+		int attributes[] = { GLX_RGBA, GLX_DOUBLEBUFFER, GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8, GLX_ALPHA_SIZE, 8, None };
+		XVisualInfo *visual = glXChooseVisual(win->dpy, win->screen, attributes);
+
+		if(visual) {
+			win->visual = visual->visual;
+			win->depth = (uint32_t)visual->depth;
+			XFree(visual);
+
+		} else {
+			fprintf(stderr, "mkwin: no double-buffered RGBA GLX visual\n");
+
+			if(window_count == 0) {
+				if(win->xim) {
+					XCloseIM(win->xim);
+
+				}
+
+				XCloseDisplay(win->dpy);
+
+			}
+
+			free(win);
+			return NULL;
+
+		}
+
+	}
+#endif
+
+	win->colormap = XCreateColormap(win->dpy, win->root, win->visual, AllocNone);
 
 	XSetWindowAttributes wa;
 	wa.background_pixmap = None;
@@ -561,14 +683,35 @@ MKWIN_API struct mkwin_window *mkwin_open(struct mkwin_window *parent, const cha
 
 	if(parent && !(flags & MKWIN_UNDECORATED)) {
 		XSetTransientForHint(win->dpy, win->win, parent->win);
+
 	}
 
-	XSetWMProtocols(win->dpy, win->win, &win->atoms.wm_delete, 1);
+	Atom protocols[] = { win->atoms.wm_delete, win->atoms.net_wm_sync_request };
+	int protocol_count = 1;
+	int sync_major, sync_minor;
+
+	if(XSyncInitialize(win->dpy, &sync_major, &sync_minor)) {
+		XSyncValue initial;
+
+		XSyncIntToValue(&initial, 0);
+		win->resize_counter = XSyncCreateCounter(win->dpy, initial);
+
+		if(win->resize_counter) {
+			unsigned long counter = win->resize_counter;
+
+			XChangeProperty(win->dpy, win->win, win->atoms.net_wm_sync_counter, XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&counter, 1);
+			++protocol_count;
+
+		}
+	}
+
+	XSetWMProtocols(win->dpy, win->win, protocols, protocol_count);
 
 	if(flags & MKWIN_UNDECORATED) {
-		struct { unsigned long flags, functions, decorations; long input_mode; unsigned long status; } mwm = { 2, 0, 0, 0, 0 };
+		struct mkwin_motif_hints mwm = { 2, 0, 0, 0, 0 };
 		Atom motif_wm_hints = XInternAtom(win->dpy, "_MOTIF_WM_HINTS", False);
 		XChangeProperty(win->dpy, win->win, motif_wm_hints, motif_wm_hints, 32, PropModeReplace, (unsigned char *)&mwm, 5);
+
 	}
 
 	pid_t pid = getpid();
@@ -585,14 +728,19 @@ MKWIN_API struct mkwin_window *mkwin_open(struct mkwin_window *parent, const cha
 	{
 		XSizeHints hints = {0};
 		hints.flags = PMinSize;
+
 		if(flags & MKWIN_UNDECORATED) {
 			hints.min_width = 1;
 			hints.min_height = 1;
+
 		} else {
 			hints.min_width = 200;
 			hints.min_height = 100;
+
 		}
+
 		XSetWMNormalHints(win->dpy, win->win, &hints);
+
 	}
 
 	win->cursor_default = XCreateFontCursor(win->dpy, XC_left_ptr);
@@ -602,6 +750,7 @@ MKWIN_API struct mkwin_window *mkwin_open(struct mkwin_window *parent, const cha
 
 	if(win->xim) {
 		win->xic = XCreateIC(win->xim, XNInputStyle, XIMPreeditNothing | XIMStatusNothing, XNClientWindow, win->win, XNFocusWindow, win->win, NULL);
+
 	}
 
 	win->scale = mkwin_detect_scale(win);
@@ -609,14 +758,53 @@ MKWIN_API struct mkwin_window *mkwin_open(struct mkwin_window *parent, const cha
 	XFlush(win->dpy);
 
 	mkwin_register(win);
-	shm_completion_type = XShmGetEventBase(win->dpy) + ShmCompletion;
-	struct mkwin_framebuffer *buffer = &win->buffer;
 
-	if(mkwin_fb_create(win, &buffer->shm, &buffer->img, &buffer->pixels, w, h, &buffer->capacity)) {
-		win->pixels = buffer->pixels;
-		mkwin_publish(win);
-		return win;
+	if(window_count == 1) {
+		char *path = getenv("MKWIN_RESIZE_LOG");
 
+		if(path && path[0]) {
+			resize_log = fopen(path, "a");
+
+			if(resize_log) {
+				setvbuf(resize_log, NULL, _IOLBF, 0);
+				fprintf(stderr, "mkwin: resize trace: %s\n", path);
+
+			} else {
+				perror("mkwin: cannot open resize trace");
+
+			}
+		}
+	}
+
+	mkwin_resize_trace(win, "open title=%s counter=0x%lx opengl=%u", title, win->resize_counter, use_opengl);
+
+#ifdef MKWIN_OPENGL
+
+	if(use_opengl) {
+		win->gl.display = win->dpy;
+		win->gl.window = win->win;
+
+		if(mkwin_gl_create(&win->gl, w, h)) {
+			win->pixels = win->gl.pixels;
+			mkwin_publish(win);
+			mkwin_resize_trace(win, "OpenGL initialized profile=0x%x", win->gl.profile);
+			return win;
+
+		}
+
+	}
+#endif
+
+	if(!use_opengl) {
+		struct mkwin_framebuffer *buffer = &win->buffer;
+		shm_completion_type = XShmGetEventBase(win->dpy) + ShmCompletion;
+
+		if(mkwin_fb_create(win, &buffer->shm, &buffer->img, &buffer->pixels, w, h, &buffer->capacity)) {
+			win->pixels = buffer->pixels;
+			mkwin_publish(win);
+			return win;
+
+		}
 	}
 
 	mkwin_destroy(win);
@@ -637,36 +825,65 @@ MKWIN_API void mkwin_unmap(struct mkwin_window *win) {
 }
 
 // [=]===^=[ mkwin_destroy ]=======================================[=]
-// Per-window teardown; when the last window on the connection goes, the shared
-// input method and Display are closed too.
 MKWIN_API void mkwin_destroy(struct mkwin_window *win) {
+	mkwin_resize_trace(win, "destroy");
+
+	while(win->popup_count) {
+		mkwin_popup_close(win->popups[win->popup_count - 1]);
+
+	}
+
 	for(uint32_t i = 0; i < win->incr_send_count; ++i) {
 		free(win->incr_send[i].data);
+
 	}
+
 	win->incr_send_count = 0;
 	drop_free(win);
 	free(win->clip_text);
 
+#ifdef MKWIN_OPENGL
+	mkwin_gl_destroy(&win->gl);
+#endif
 	mkwin_fb_wait(win, &win->buffer.shm, &win->buffer.pending);
 	mkwin_fb_destroy(win, &win->buffer.shm, win->buffer.img);
 	XFreeCursor(win->dpy, win->cursor_default);
 	XFreeCursor(win->dpy, win->cursor_h_resize);
 	XFreeCursor(win->dpy, win->cursor_v_resize);
+
 	if(win->xic) {
 		XDestroyIC(win->xic);
 		win->xic = NULL;
+
 	}
+
 	XFreeGC(win->dpy, win->gc);
+
+	if(win->resize_counter) {
+		XSyncDestroyCounter(win->dpy, win->resize_counter);
+
+	}
+
 	XDestroyWindow(win->dpy, win->win);
+	XFreeColormap(win->dpy, win->colormap);
 
 	mkwin_unregister(win);
 
 	if(window_count == 0) {
+		if(resize_log) {
+			fclose(resize_log);
+			resize_log = NULL;
+
+		}
+
 		if(win->xim) {
 			XCloseIM(win->xim);
+
 		}
+
 		if(win->dpy) {
 			XCloseDisplay(win->dpy);
+
 		}
 	}
 
@@ -678,6 +895,7 @@ MKWIN_API void mkwin_destroy(struct mkwin_window *win) {
 	}
 
 	free(win);
+
 }
 
 // [=]===^=[ mkwin_set_cursor ]====================================[=]
@@ -831,6 +1049,17 @@ MKWIN_API uint32_t mkwin_is_child(struct mkwin_window *win) {
 
 // [=]===^=[ mkwin_begin_frame ]===================================[=]
 MKWIN_API uint32_t mkwin_begin_frame(struct mkwin_window *win) {
+#ifdef MKWIN_OPENGL
+	if(win->gl.context) {
+		uint32_t age = win->gl.valid;
+		win->gl.valid = 1;
+		win->pixels = win->gl.pixels;
+		mkwin_publish(win);
+		return age;
+
+	}
+#endif
+
 	struct mkwin_framebuffer *buffer = &win->buffer;
 	uint32_t age = buffer->valid;
 
@@ -844,6 +1073,24 @@ MKWIN_API uint32_t mkwin_begin_frame(struct mkwin_window *win) {
 
 // [=]===^=[ mkwin_present ]=======================================[=]
 MKWIN_API void mkwin_present(struct mkwin_window *win) {
+	if(win->resize_state == MKWIN_RESIZE_CONFIGURED) {
+		win->resize_state = MKWIN_RESIZE_PRESENTED;
+
+	}
+
+	if(win->resize_state != MKWIN_RESIZE_IDLE) {
+		mkwin_resize_trace(win, "present full");
+
+	}
+
+#ifdef MKWIN_OPENGL
+	if(win->gl.context) {
+		mkwin_gl_damage(&win->gl, 0, 0, win->win_w, win->win_h);
+		return;
+
+	}
+#endif
+
 	struct mkwin_framebuffer *buffer = &win->buffer;
 	XShmPutImage(win->dpy, win->win, win->gc, buffer->img, 0, 0, 0, 0, (uint32_t)win->win_w, (uint32_t)win->win_h, True);
 	++buffer->pending;
@@ -880,6 +1127,25 @@ MKWIN_API void mkwin_present_region(struct mkwin_window *win, int32_t x, int32_t
 
 	}
 
+	if(win->resize_state == MKWIN_RESIZE_CONFIGURED) {
+		win->resize_state = MKWIN_RESIZE_PRESENTED;
+
+	}
+
+	if(win->resize_state != MKWIN_RESIZE_IDLE) {
+		mkwin_resize_trace(win, "present region=%d,%d,%d,%d", x, y, w, h);
+
+	}
+
+#ifdef MKWIN_OPENGL
+
+	if(win->gl.context) {
+		mkwin_gl_damage(&win->gl, x, y, w, h);
+		return;
+
+	}
+#endif
+
 	struct mkwin_framebuffer *buffer = &win->buffer;
 	XShmPutImage(win->dpy, win->win, win->gc, buffer->img, x, y, x, y, (uint32_t)w, (uint32_t)h, True);
 	++buffer->pending;
@@ -889,19 +1155,34 @@ MKWIN_API void mkwin_present_region(struct mkwin_window *win, int32_t x, int32_t
 
 // [=]===^=[ mkwin_flush ]=========================================[=]
 MKWIN_API void mkwin_flush(struct mkwin_window *win) {
+#ifdef MKWIN_OPENGL
+	mkwin_gl_flush(&win->gl);
+#endif
+	mkwin_resize_acknowledge(win);
 	XFlush(win->dpy);
+
 }
 
-// [=]===^=[ mkwin_sync ]==========================================[=]
+// [=]===^=[ mkwin_sync ]=====================================================================[=]
 MKWIN_API void mkwin_sync(struct mkwin_window *win) {
-	XSync(win->dpy, False);
-
 	for(uint32_t i = 0; i < window_count; ++i) {
-		struct mkwin_framebuffer *buffer = &windows[i]->buffer;
+#ifdef MKWIN_OPENGL
+		mkwin_gl_finish(&windows[i]->gl);
 
+		for(uint32_t popup = 0; popup < windows[i]->popup_count; ++popup) {
+			mkwin_gl_finish(&windows[i]->popups[popup]->gl);
+
+		}
+#endif
+		mkwin_resize_acknowledge(windows[i]);
+
+		struct mkwin_framebuffer *buffer = &windows[i]->buffer;
 		mkwin_fb_wait(windows[i], &buffer->shm, &buffer->pending);
 
 	}
+
+	XSync(win->dpy, False);
+
 }
 
 // ---------------------------------------------------------------------------
@@ -912,11 +1193,16 @@ MKWIN_API void mkwin_sync(struct mkwin_window *win) {
 MKWIN_API struct mkwin_popup *mkwin_popup_open(struct mkwin_window *parent, int32_t x, int32_t y, int32_t w, int32_t h) {
 	if(parent->popup_count >= MKWIN_MAX_POPUPS) {
 		return NULL;
+
 	}
+
 	struct mkwin_popup *p = (struct mkwin_popup *)calloc(1, sizeof(*p));
+
 	if(!p) {
 		return NULL;
+
 	}
+
 	p->parent = parent;
 	p->x = x;
 	p->y = y;
@@ -931,18 +1217,47 @@ MKWIN_API struct mkwin_popup *mkwin_popup_open(struct mkwin_window *parent, int3
 	attrs.border_pixel = 0;
 
 	p->xwin = XCreateWindow(parent->dpy, parent->root, x, y, (uint32_t)w, (uint32_t)h, 0, (int)parent->depth, InputOutput, parent->visual, CWOverrideRedirect | CWSaveUnder | CWEventMask | CWColormap | CWBorderPixel, &attrs);
+
 	if(!p->xwin) {
 		free(p);
 		return NULL;
+
 	}
 
-	mkwin_fb_create(parent, &p->shm, &p->img, &p->pixels, w, h, NULL);
+#ifdef MKWIN_OPENGL
+
+	if(parent->gl.context) {
+		p->gl.display = parent->dpy;
+		p->gl.window = p->xwin;
+
+		if(mkwin_gl_create(&p->gl, w, h)) {
+			p->pixels = p->gl.pixels;
+
+		} else {
+			XDestroyWindow(parent->dpy, p->xwin);
+			free(p);
+			return NULL;
+
+		}
+
+	} else {
+#endif
+		if(!mkwin_fb_create(parent, &p->shm, &p->img, &p->pixels, w, h, NULL)) {
+			XDestroyWindow(parent->dpy, p->xwin);
+			free(p);
+			return NULL;
+
+		}
+#ifdef MKWIN_OPENGL
+	}
+#endif
 
 	XMapRaised(parent->dpy, p->xwin);
 	XFlush(parent->dpy);
 
 	parent->popups[parent->popup_count++] = p;
 	return p;
+
 }
 
 // [=]===^=[ mkwin_popup_framebuffer ]=============================[=]
@@ -952,6 +1267,15 @@ MKWIN_API uint32_t *mkwin_popup_framebuffer(struct mkwin_popup *popup) {
 
 // [=]===^=[ mkwin_popup_present ]=================================[=]
 MKWIN_API void mkwin_popup_present(struct mkwin_popup *popup) {
+#ifdef MKWIN_OPENGL
+	if(popup->gl.context) {
+		mkwin_gl_damage(&popup->gl, 0, 0, popup->w, popup->h);
+		mkwin_gl_flush(&popup->gl);
+		return;
+
+	}
+#endif
+
 	struct mkwin_window *parent = popup->parent;
 	uint64_t pending = 1;
 	XShmPutImage(parent->dpy, popup->xwin, parent->gc, popup->img, 0, 0, 0, 0, (uint32_t)popup->w, (uint32_t)popup->h, True);
@@ -963,24 +1287,37 @@ MKWIN_API void mkwin_popup_present(struct mkwin_popup *popup) {
 // [=]===^=[ mkwin_popup_close ]===================================[=]
 MKWIN_API void mkwin_popup_close(struct mkwin_popup *popup) {
 	struct mkwin_window *parent = popup->parent;
+#ifdef MKWIN_OPENGL
+	mkwin_gl_destroy(&popup->gl);
+#endif
+
 	if(popup->img) {
 		mkwin_fb_destroy(parent, &popup->shm, popup->img);
 		popup->img = NULL;
+
 	}
+
 	if(popup->xwin) {
 		XDestroyWindow(parent->dpy, popup->xwin);
 		popup->xwin = 0;
+
 	}
+
 	for(uint32_t i = 0; i < parent->popup_count; ++i) {
 		if(parent->popups[i] == popup) {
 			for(uint32_t j = i; j + 1 < parent->popup_count; ++j) {
 				parent->popups[j] = parent->popups[j + 1];
+
 			}
+
 			--parent->popup_count;
 			break;
+
 		}
 	}
+
 	free(popup);
+
 }
 
 // ---------------------------------------------------------------------------
@@ -1025,6 +1362,8 @@ MKWIN_API void mkwin_set_min_size(struct mkwin_window *win, int32_t min_w, int32
 	hints.min_width = min_w;
 	hints.min_height = min_h;
 	XSetWMNormalHints(win->dpy, win->win, &hints);
+	mkwin_resize_trace(win, "minimum width=%d height=%d", min_w, min_h);
+
 }
 
 // [=]===^=[ mkwin_translate_coords ]==============================[=]
@@ -1038,35 +1377,58 @@ MKWIN_API void mkwin_translate_coords(struct mkwin_window *win, int32_t local_x,
 // ---------------------------------------------------------------------------
 
 // [=]===^=[ mkwin_wait ]==========================================[=]
-// timeout_ns < 0: block indefinitely. == 0: return at once. > 0: wait up to ns.
 MKWIN_API void mkwin_wait(struct mkwin_window *win, int64_t timeout_ns) {
 	if(timeout_ns == 0) {
 		return;
+
 	}
+
 	if(XEventsQueued(win->dpy, QueuedAlready) > 0) {
 		return;
+
 	}
+
+	for(uint32_t i = 0; i < window_count; ++i) {
+		if(windows[i]->resize_state == MKWIN_RESIZE_REQUESTED) {
+			uint64_t now = mkwin_now_ns();
+			int64_t remaining = windows[i]->resize_deadline > now ? (int64_t)(windows[i]->resize_deadline - now) : 0;
+
+			if(timeout_ns < 0 || remaining < timeout_ns) {
+				timeout_ns = remaining;
+
+			}
+		}
+	}
+
 	XFlush(win->dpy);
 	struct pollfd pfds[1 + MKWIN_MAX_WAIT_FDS];
 	uint32_t nfds = 0;
 	pfds[nfds].fd = ConnectionNumber(win->dpy);
 	pfds[nfds].events = POLLIN;
 	++nfds;
+
 	for(uint32_t i = 0; i < wait_fd_count; ++i) {
 		pfds[nfds].fd = wait_fds[i];
 		pfds[nfds].events = POLLIN;
 		++nfds;
+
 	}
+
 	if(timeout_ns < 0) {
 		ppoll(pfds, nfds, NULL, NULL);
+
 	} else {
 		struct timespec ts;
+
 		ts.tv_sec = (time_t)(timeout_ns / 1000000000ll);
 		ts.tv_nsec = (long)(timeout_ns % 1000000000ll);
 		ppoll(pfds, nfds, &ts, NULL);
+
 	}
+
 	if(pfds[0].revents & POLLIN) {
 		XEventsQueued(win->dpy, QueuedAfterReading);
+
 	}
 }
 
@@ -1177,11 +1539,16 @@ static uint32_t mkwin_input_chunk(struct mkwin_window *win, struct mkwin_event *
 MKWIN_API uint32_t mkwin_pending(struct mkwin_window *win) {
 	if(win->input_head || win->deferred_head != win->deferred_tail) {
 		return 1;
+
 	}
+
 	if(XEventsQueued(win->dpy, QueuedAlready) > 0) {
 		return 1;
+
 	}
-	return 0;
+
+	return win->resize_state == MKWIN_RESIZE_REQUESTED && mkwin_now_ns() >= win->resize_deadline;
+
 }
 
 // [=]===^=[ mkwin_translate_keysym ]==============================[=]
@@ -1616,18 +1983,34 @@ static void mkwin_translate_xevent(struct mkwin_window *owner, XEvent *xev, stru
 
 		case ConfigureNotify: {
 			if(xev->xconfigure.window == owner->win) {
+				mkwin_resize_trace(owner, "configure received x=%d y=%d width=%d height=%d synthetic=%d serial=%lu", xev->xconfigure.x, xev->xconfigure.y, xev->xconfigure.width, xev->xconfigure.height, xev->xconfigure.send_event, xev->xconfigure.serial);
+
 				while(XEventsQueued(owner->dpy, QueuedAlready) > 0) {
 					XEvent peek;
+
 					XPeekEvent(owner->dpy, &peek);
+
 					if(peek.type != ConfigureNotify || peek.xconfigure.window != xev->xconfigure.window) {
 						break;
+
 					}
+
 					XNextEvent(owner->dpy, xev);
+					mkwin_resize_trace(owner, "configure coalesced x=%d y=%d width=%d height=%d synthetic=%d serial=%lu", xev->xconfigure.x, xev->xconfigure.y, xev->xconfigure.width, xev->xconfigure.height, xev->xconfigure.send_event, xev->xconfigure.serial);
+
 				}
+
 				owner->win_w = xev->xconfigure.width;
 				owner->win_h = xev->xconfigure.height;
 				mkwin_fb_resize(owner);
 				mkwin_publish(owner);
+
+				if(owner->resize_state != MKWIN_RESIZE_IDLE) {
+					owner->resize_state = MKWIN_RESIZE_CONFIGURED;
+
+				}
+
+				mkwin_resize_trace(owner, "configure applied");
 				ev->type = MKWIN_EV_RESIZE;
 				ev->width = owner->win_w;
 				ev->height = owner->win_h;
@@ -1751,6 +2134,14 @@ static void mkwin_translate_xevent(struct mkwin_window *owner, XEvent *xev, stru
 		case ClientMessage: {
 			if((Atom)xev->xclient.data.l[0] == owner->atoms.wm_delete) {
 				ev->type = MKWIN_EV_CLOSE;
+			} else if(owner->resize_counter && xev->xclient.message_type == owner->atoms.wm_protocols && (Atom)xev->xclient.data.l[0] == owner->atoms.net_wm_sync_request) {
+				uint64_t requested = (uint64_t)(uint32_t)xev->xclient.data.l[3] << 32 | (uint32_t)xev->xclient.data.l[2];
+
+				mkwin_resize_trace(owner, "request received requested=%" PRIu64 " timestamp=%u serial=%lu", requested, (uint32_t)xev->xclient.data.l[1], xev->xclient.serial);
+				XSyncIntsToValue(&owner->resize_value, (uint32_t)xev->xclient.data.l[2], (int32_t)xev->xclient.data.l[3]);
+				owner->resize_state = MKWIN_RESIZE_REQUESTED;
+				owner->resize_deadline = mkwin_now_ns() + 16000000ull;
+
 			} else {
 				mkwin_xdnd_handle(owner, &xev->xclient, ev);
 			}
@@ -1838,7 +2229,39 @@ MKWIN_API uint32_t mkwin_poll(struct mkwin_window *win, struct mkwin_event *ev) 
 	}
 
 	if(XEventsQueued(win->dpy, QueuedAlready) == 0) {
-		return 0;
+		if(win->resize_state == MKWIN_RESIZE_REQUESTED && mkwin_now_ns() >= win->resize_deadline) { // NOTE(peter): Xfwm can omit ConfigureNotify when a resize reverses onto the applied size.
+			Window root;
+			int x, y;
+			unsigned int width, height, border, depth;
+			Status status = XGetGeometry(win->dpy, win->win, &root, &x, &y, &width, &height, &border, &depth);
+
+			if(XEventsQueued(win->dpy, QueuedAlready) == 0) {
+				if(status) {
+					mkwin_resize_trace(win, "configure missing; queried drawable=%ux%u", width, height);
+
+					if(width != (uint32_t)win->win_w || height != (uint32_t)win->win_h) {
+						win->win_w = (int32_t)width;
+						win->win_h = (int32_t)height;
+						mkwin_fb_resize(win);
+						mkwin_publish(win);
+
+					}
+
+					win->resize_state = MKWIN_RESIZE_CONFIGURED;
+					ev->type = MKWIN_EV_RESIZE;
+					ev->width = win->win_w;
+					ev->height = win->win_h;
+					return 1;
+
+				}
+
+				return 0;
+
+			}
+		} else {
+			return 0;
+
+		}
 	}
 
 	XEvent xev;

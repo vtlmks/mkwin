@@ -11,6 +11,10 @@
 #include <windows.h>
 #include <shellapi.h>
 
+#ifdef MKWIN_OPENGL
+#include "mkwin_opengl.h"
+#endif
+
 #define MKWIN_MAX_WINDOWS   16
 #define MKWIN_MAX_POPUPS    8
 #define MKWIN_MAX_GLVIEWS   16
@@ -20,6 +24,9 @@
 // An override-redirect overlay (menu/tooltip/dropdown). mkwin owns the window
 // and its GDI DIB framebuffer.
 struct mkwin_popup {
+#ifdef MKWIN_OPENGL
+	struct mkwin_gl_surface gl;
+#endif
 	struct mkwin_window *parent;
 	HWND hwnd;
 	HDC hdc_mem;
@@ -51,6 +58,9 @@ struct mkwin_font {
 // The window handle: OS window, its GDI DIB framebuffer, DPI scale, a per-window
 // event queue filled by the WndProc, and the resources it owns.
 struct mkwin_window {
+#ifdef MKWIN_OPENGL
+	struct mkwin_gl_surface gl;
+#endif
 	HWND hwnd;
 	HDC hdc_mem;
 	HBITMAP hbmp;

@@ -26,8 +26,10 @@
 // Optional modules, compiled in only when the host asks for them:
 //   MKWIN_FONT     - FreeType/GDI glyph rasterization into host-owned storage.
 //   MKWIN_GLVIEW   - GLX/WGL child windows for embedded OpenGL views.
+//   MKWIN_OPENGL   - Optional texture-upload presenter (link GL/opengl32).
+// Builds with MKWIN_OPENGL default to OpenGL; MKWIN_PRESENT=software selects XShm/GDI.
 // A program that renders its own text (bitmap font, etc) and needs no GL leaves
-// both undefined and links neither.
+// these undefined and links none of their dependencies.
 
 // ---------------------------------------------------------------------------
 // Event model
@@ -80,6 +82,7 @@ enum {
 // Window-creation flags. Only platform-visible styling lives here; higher-level
 // semantics (hidden-on-startup, hide-on-close policy) stay in the host.
 #define MKWIN_UNDECORATED   (1u << 0)
+#define MKWIN_OPENGL_PRESENT (1u << 16)
 
 // ---------------------------------------------------------------------------
 // Host-published state
@@ -133,16 +136,20 @@ MKWIN_API uint32_t *mkwin_framebuffer(struct mkwin_window *win);
 // Acquire the single writable framebuffer before drawing and refresh host.out_fb.
 // Wait for outstanding presentation reads before reusing the pixels. Linux returns
 // zero for undefined contents after creation or resize, or one for retained contents.
-// Windows returns one. Redraw fully when the returned age is zero.
+// GDI returns one. OpenGL returns zero after creation/resize and one otherwise.
+// Redraw fully when the returned age is zero.
 // Call once per frame, before drawing and any present/present_region calls for that frame.
 MKWIN_API uint32_t mkwin_begin_frame(struct mkwin_window *win);
 MKWIN_API void mkwin_size(struct mkwin_window *win, int32_t *out_w, int32_t *out_h);
 MKWIN_API float mkwin_scale(struct mkwin_window *win);
 MKWIN_API void mkwin_present(struct mkwin_window *win);
 MKWIN_API void mkwin_present_region(struct mkwin_window *win, int32_t x, int32_t y, int32_t w, int32_t h);
+// Commit all regions submitted for the frame. OpenGL records damage during
+// present/present_region, then uploads, draws and swaps once here. CPU pixels
+// can be reused after flush; call it before starting the next frame.
 MKWIN_API void mkwin_flush(struct mkwin_window *win);
-// Flush and wait for the server to finish processing (X11 XSync); no-op where
-// presentation is synchronous (Win32).
+// Commit pending frames and wait for processing: XSync/XShm completion, GdiFlush,
+// or OpenGL glFinish. This does not wait for compositor display or scanout.
 MKWIN_API void mkwin_sync(struct mkwin_window *win);
 
 // ---------------------------------------------------------------------------
