@@ -288,6 +288,7 @@ Events targeting a popup arrive through the parent window's `mkwin_poll` with
 ## Clipboard and drag-and-drop
 
 ```c
+uint32_t mkwin_clipboard_write(struct mkwin_window *win, const char *text, uint32_t len);
 void  mkwin_clipboard_set(struct mkwin_window *win, const char *text, uint32_t len);
 char *mkwin_clipboard_get(struct mkwin_window *win, uint32_t *out_len);
 
@@ -296,10 +297,12 @@ uint32_t    mkwin_drop_count(struct mkwin_window *win);
 const char *mkwin_drop_path(struct mkwin_window *win, uint32_t index);
 ```
 
+- **`mkwin_clipboard_write`** returns one when the write succeeds and zero on failure. Use it before deleting text on cut.
+- On X11, **`mkwin_primary_set`** and **`mkwin_primary_get`** provide the same write and read operations for the primary selection. Its contents are independent of the clipboard.
 - **`mkwin_clipboard_set`** puts `len` bytes of text on the clipboard.
 - **`mkwin_clipboard_get`** returns a `malloc`'d, NUL-terminated copy of the
   clipboard text that the caller frees; `*out_len` is the length excluding the
-  terminator. Returns `NULL` when the selection is empty or not text. On X11 large
+  terminator. Returns `NULL` when text is unavailable. On X11 large
   selections are transferred via the INCR protocol transparently.
 - **`mkwin_drop_enable`** advertises the window as a drop target (XDnD / OLE).
 - After an `MKWIN_EV_DROP` event, **`mkwin_drop_count`** returns how many files were

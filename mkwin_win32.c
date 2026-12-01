@@ -1458,8 +1458,8 @@ MKWIN_API uint32_t mkwin_poll(struct mkwin_window *win, struct mkwin_event *ev) 
 // Clipboard
 // ---------------------------------------------------------------------------
 
-// [=]===^=[ mkwin_clipboard_set ]================================================================[=]
-MKWIN_API void mkwin_clipboard_set(struct mkwin_window *win, const char *text, uint32_t len) {
+// [=]===^=[ mkwin_clipboard_write ]================================================================[=]
+MKWIN_API uint32_t mkwin_clipboard_write(struct mkwin_window *win, const char *text, uint32_t len) {
 	WCHAR *converted = mkwin_utf16(text, len);
 
 	if(converted) {
@@ -1474,10 +1474,10 @@ MKWIN_API void mkwin_clipboard_set(struct mkwin_window *win, const char *text, u
 				GlobalUnlock(memory);
 
 				if(OpenClipboard(win->hwnd)) {
-					EmptyClipboard();
-
-					if(SetClipboardData(CF_UNICODETEXT, memory)) {
-						memory = NULL;
+					if(EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, memory)) {
+						CloseClipboard();
+						free(converted);
+						return 1;
 
 					}
 
@@ -1486,15 +1486,22 @@ MKWIN_API void mkwin_clipboard_set(struct mkwin_window *win, const char *text, u
 				}
 			}
 
-			if(memory) {
-				GlobalFree(memory);
+			GlobalFree(memory);
 
-			}
 		}
 
 		free(converted);
 
 	}
+
+	return 0;
+
+}
+
+// [=]===^=[ mkwin_clipboard_set ]==============================================================[=]
+MKWIN_API void mkwin_clipboard_set(struct mkwin_window *win, const char *text, uint32_t len) {
+	mkwin_clipboard_write(win, text, len);
+
 }
 
 // [=]===^=[ mkwin_clipboard_get ]================================================================[=]

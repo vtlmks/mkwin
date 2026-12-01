@@ -219,10 +219,17 @@ MKWIN_API void mkwin_popup_close(struct mkwin_popup *popup);
 // Clipboard and drag-and-drop
 // ---------------------------------------------------------------------------
 
+// Returns one after acquiring the clipboard and storing the text.
+MKWIN_API uint32_t mkwin_clipboard_write(struct mkwin_window *win, const char *text, uint32_t len);
 MKWIN_API void mkwin_clipboard_set(struct mkwin_window *win, const char *text, uint32_t len);
 // Returns a malloc'd, NUL-terminated buffer the caller frees; *out_len excludes
-// the terminator. Returns NULL when the selection is empty or not text.
+// the terminator. Returns NULL when text is unavailable.
 MKWIN_API char *mkwin_clipboard_get(struct mkwin_window *win, uint32_t *out_len);
+
+#ifndef _WIN32
+MKWIN_API uint32_t mkwin_primary_set(struct mkwin_window *win, const char *text, uint32_t len);
+MKWIN_API char *mkwin_primary_get(struct mkwin_window *win, uint32_t *out_len);
+#endif
 
 // Advertise the window as an XDnD/OLE drop target. After an MKWIN_EV_DROP event
 // the dropped file paths are readable until the next drop; the returned strings

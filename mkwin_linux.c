@@ -840,7 +840,8 @@ MKWIN_API void mkwin_destroy(struct mkwin_window *win) {
 
 	win->incr_send_count = 0;
 	drop_free(win);
-	free(win->clip_text);
+	free(win->clipboard.text);
+	free(win->primary.text);
 
 #ifdef MKWIN_OPENGL
 	mkwin_gl_destroy(&win->gl);
@@ -1729,7 +1730,7 @@ static uint32_t mkwin_clip_chunk_bytes(Display *dpy) {
 // advertise the size via an INCR-typed property, and watch the requestor for the
 // property deletions that pace the stream. Returns 0 if it cannot start (no slot,
 // OOM, or a same-process requestor whose event mask we must not clobber).
-static uint32_t mkwin_clip_incr_begin(struct mkwin_window *win, Window requestor, Atom property, Atom target) {
+static uint32_t mkwin_clip_incr_begin(struct mkwin_window *win, struct mkwin_selection *data, Window requestor, Atom property, Atom target) {
 	if(win->incr_send_count >= MKWIN_CLIP_INCR_MAX) {
 		return 0;
 	}
@@ -1738,18 +1739,18 @@ static uint32_t mkwin_clip_incr_begin(struct mkwin_window *win, Window requestor
 			return 0;
 		}
 	}
-	char *copy = (char *)malloc(win->clip_len ? win->clip_len : 1);
+	char *copy = (char *)malloc(data->len ? data->len : 1);
 	if(!copy) {
 		return 0;
 	}
-	memcpy(copy, win->clip_text, win->clip_len);
+	memcpy(copy, data->text, data->len);
 
 	struct mkwin_clip_incr *e = &win->incr_send[win->incr_send_count++];
 	e->requestor = requestor;
 	e->property = property;
 	e->type = target;
 	e->data = copy;
-	e->len = win->clip_len;
+	e->len = data->len;
 	e->offset = 0;
 
 	XSelectInput(win->dpy, requestor, PropertyChangeMask);
@@ -1881,44 +1882,82 @@ static char *mkwin_clip_recv_incr(struct mkwin_window *win, uint32_t *out_len) {
 	return buf;
 }
 
-// [=]===^=[ mkwin_clipboard_set ]=================================[=]
-MKWIN_API void mkwin_clipboard_set(struct mkwin_window *win, const char *text, uint32_t len) {
-	if(len + 1 > win->clip_cap) {
-		uint32_t cap = win->clip_cap ? win->clip_cap : 256;
-		while(cap < len + 1) {
-			cap *= 2;
+// [=]===^=[ mkwin_selection_write ]============================================================[=]
+static uint32_t mkwin_selection_write(struct mkwin_window *win, Atom atom, struct mkwin_selection *data, const char *text, uint32_t len) {
+	size_t bytes = (size_t)len + 1;
+
+	if(bytes > data->capacity) {
+		char *buffer = realloc(data->text, bytes);
+
+		if(!buffer) {
+			return 0;
+
 		}
-		char *nt = (char *)realloc(win->clip_text, cap);
-		if(!nt) {
-			return;
-		}
-		win->clip_text = nt;
-		win->clip_cap = cap;
+
+		data->text = buffer;
+		data->capacity = bytes;
+
 	}
-	memcpy(win->clip_text, text, len);
-	win->clip_text[len] = '\0';
-	win->clip_len = len;
-	XSetSelectionOwner(win->dpy, win->atoms.clipboard, win->win, CurrentTime);
-	XFlush(win->dpy);
+
+	XSetSelectionOwner(win->dpy, atom, win->win, CurrentTime);
+
+	if(XGetSelectionOwner(win->dpy, atom) != win->win) {
+		return 0;
+
+	}
+
+	memcpy(data->text, text, len);
+	data->text[len] = '\0';
+	data->len = len;
+	return 1;
+
 }
 
-// [=]===^=[ mkwin_clipboard_get ]=================================[=]
-MKWIN_API char *mkwin_clipboard_get(struct mkwin_window *win, uint32_t *out_len) {
+// [=]===^=[ mkwin_clipboard_write ]============================================================[=]
+MKWIN_API uint32_t mkwin_clipboard_write(struct mkwin_window *win, const char *text, uint32_t len) {
+	return mkwin_selection_write(win, win->atoms.clipboard, &win->clipboard, text, len);
+
+}
+
+// [=]===^=[ mkwin_clipboard_set ]==============================================================[=]
+MKWIN_API void mkwin_clipboard_set(struct mkwin_window *win, const char *text, uint32_t len) {
+	mkwin_clipboard_write(win, text, len);
+
+}
+
+// [=]===^=[ mkwin_primary_set ]================================================================[=]
+MKWIN_API uint32_t mkwin_primary_set(struct mkwin_window *win, const char *text, uint32_t len) {
+	return mkwin_selection_write(win, XA_PRIMARY, &win->primary, text, len);
+
+}
+
+// [=]===^=[ mkwin_selection_read ]=============================================================[=]
+static char *mkwin_selection_read(struct mkwin_window *win, Atom atom, uint32_t *out_len) {
+	Window owner = XGetSelectionOwner(win->dpy, atom);
 	*out_len = 0;
 
-	if(XGetSelectionOwner(win->dpy, win->atoms.clipboard) == win->win) {
-		uint32_t len = win->clip_len;
-		char *buf = (char *)malloc(len + 1);
-		if(!buf) {
-			return NULL;
-		}
-		memcpy(buf, win->clip_text, len);
-		buf[len] = '\0';
-		*out_len = len;
-		return buf;
+	if(owner == None) {
+		return NULL;
+
 	}
 
-	XConvertSelection(win->dpy, win->atoms.clipboard, win->atoms.utf8_string, win->atoms.mkwin_clip_prop, win->win, CurrentTime);
+	for(uint32_t i = 0; i < window_count; ++i) {
+		if(windows[i]->win == owner) {
+			struct mkwin_selection *data = atom == XA_PRIMARY ? &windows[i]->primary : &windows[i]->clipboard;
+			char *copy = malloc((size_t)data->len + 1);
+
+			if(copy) {
+				memcpy(copy, data->text, (size_t)data->len + 1);
+				*out_len = data->len;
+
+			}
+
+			return copy;
+
+		}
+	}
+
+	XConvertSelection(win->dpy, atom, win->atoms.utf8_string, win->atoms.mkwin_clip_prop, win->win, CurrentTime);
 	XFlush(win->dpy);
 
 	XEvent xev;
@@ -1937,6 +1976,12 @@ MKWIN_API char *mkwin_clipboard_get(struct mkwin_window *win, uint32_t *out_len)
 			if(probe) {
 				XFree(probe);
 			}
+			if(type == win->atoms.utf8_string && format == 8 && !bytes_after) {
+				XDeleteProperty(win->dpy, win->win, win->atoms.mkwin_clip_prop);
+				return calloc(1, 1);
+
+			}
+
 			if(type == win->atoms.incr) {
 				// The XChangeProperty that delivered the INCR atom already queued
 				// a PropertyNotify(NewValue); discard any such pending events so
@@ -1968,6 +2013,18 @@ MKWIN_API char *mkwin_clipboard_get(struct mkwin_window *win, uint32_t *out_len)
 		nanosleep(&ts, NULL);
 	}
 	return NULL;
+}
+
+// [=]===^=[ mkwin_clipboard_get ]==============================================================[=]
+MKWIN_API char *mkwin_clipboard_get(struct mkwin_window *win, uint32_t *out_len) {
+	return mkwin_selection_read(win, win->atoms.clipboard, out_len);
+
+}
+
+// [=]===^=[ mkwin_primary_get ]================================================================[=]
+MKWIN_API char *mkwin_primary_get(struct mkwin_window *win, uint32_t *out_len) {
+	return mkwin_selection_read(win, XA_PRIMARY, out_len);
+
 }
 
 // ---------------------------------------------------------------------------
@@ -2157,6 +2214,7 @@ static void mkwin_translate_xevent(struct mkwin_window *owner, XEvent *xev, stru
 
 		case SelectionRequest: {
 			XSelectionRequestEvent *req = &xev->xselectionrequest;
+			struct mkwin_selection *data = req->selection == XA_PRIMARY ? &owner->primary : &owner->clipboard;
 			XSelectionEvent resp;
 			memset(&resp, 0, sizeof(resp));
 			resp.type = SelectionNotify;
@@ -2171,12 +2229,12 @@ static void mkwin_translate_xevent(struct mkwin_window *owner, XEvent *xev, stru
 				XChangeProperty(owner->dpy, req->requestor, req->property, XA_ATOM, 32, PropModeReplace, (unsigned char *)supported, 2);
 				resp.property = req->property;
 			} else if(req->target == owner->atoms.utf8_string || req->target == XA_STRING) {
-				if(owner->clip_len > mkwin_clip_chunk_bytes(owner->dpy)) {
-					if(mkwin_clip_incr_begin(owner, req->requestor, req->property, req->target)) {
+				if(data->len > mkwin_clip_chunk_bytes(owner->dpy)) {
+					if(mkwin_clip_incr_begin(owner, data, req->requestor, req->property, req->target)) {
 						resp.property = req->property;
 					}
 				} else {
-					XChangeProperty(owner->dpy, req->requestor, req->property, req->target, 8, PropModeReplace, (unsigned char *)owner->clip_text, (int)owner->clip_len);
+					XChangeProperty(owner->dpy, req->requestor, req->property, req->target, 8, PropModeReplace, (unsigned char *)data->text, (int)data->len);
 					resp.property = req->property;
 				}
 			}

@@ -41,6 +41,12 @@
 // Concurrent outgoing INCR clipboard transfers, one per requestor pulling an oversized selection.
 #define MKWIN_CLIP_INCR_MAX 8
 
+struct mkwin_selection {
+	char *text;
+	uint32_t len;
+	size_t capacity;
+};
+
 // One in-flight INCR send, streamed to one requestor chunk by chunk. data is
 // owned (malloc'd) so a later clipboard change can't disturb an active transfer.
 struct mkwin_clip_incr {
@@ -193,9 +199,8 @@ struct mkwin_window {
 	uint32_t drop_count;
 
 	// Clipboard.
-	char *clip_text;
-	uint32_t clip_len;
-	uint32_t clip_cap;
+	struct mkwin_selection clipboard;
+	struct mkwin_selection primary;
 	struct mkwin_clip_incr incr_send[MKWIN_CLIP_INCR_MAX];
 	uint32_t incr_send_count;
 
