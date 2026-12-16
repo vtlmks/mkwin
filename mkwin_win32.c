@@ -168,6 +168,8 @@ static void evq_push(struct mkwin_window *win, struct mkwin_event *ev) {
 	}
 	win->evq_buf[win->evq_head] = *ev;
 	win->evq_head = next;
+	win->evq_wake = 1;
+
 }
 
 // [=]===^=[ evq_pop ]=============================================[=]
@@ -177,7 +179,9 @@ static uint32_t evq_pop(struct mkwin_window *win, struct mkwin_event *ev) {
 	}
 	*ev = win->evq_buf[win->evq_tail];
 	win->evq_tail = (win->evq_tail + 1) % MKWIN_EVQ_SIZE;
+	win->evq_wake = win->evq_head != win->evq_tail;
 	return 1;
+
 }
 
 // ---------------------------------------------------------------------------
@@ -353,6 +357,8 @@ static LRESULT CALLBACK mkwin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 				uint32_t prev = (owner->evq_head + MKWIN_EVQ_SIZE - 1) % MKWIN_EVQ_SIZE;
 				if(owner->evq_head != owner->evq_tail && owner->evq_buf[prev].type == MKWIN_EV_RESIZE) {
 					owner->evq_buf[prev] = ev;
+					owner->evq_wake = 1;
+
 				} else {
 					evq_push(owner, &ev);
 				}
@@ -367,6 +373,8 @@ static LRESULT CALLBACK mkwin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			uint32_t prev = (owner->evq_head + MKWIN_EVQ_SIZE - 1) % MKWIN_EVQ_SIZE;
 			if(owner->evq_head != owner->evq_tail && owner->evq_buf[prev].type == MKWIN_EV_MOTION) {
 				owner->evq_buf[prev] = ev;
+				owner->evq_wake = 1;
+
 			} else {
 				evq_push(owner, &ev);
 			}
@@ -1401,11 +1409,27 @@ static void mkwin_pump_messages(void) {
 MKWIN_API void mkwin_wait(struct mkwin_window *win, int64_t timeout_ns) {
 	if(timeout_ns == 0 || win->evq_head != win->evq_tail) {
 		return;
+
 	}
+
 	mkwin_pump_messages();
+
 	if(win->evq_head != win->evq_tail) {
 		return;
+
 	}
+
+	// NOTE(peter): A modal loop may leave another window's queue untouched, so wake only once until that queue changes.
+	for(uint32_t i = 0; i < window_count; ++i) {
+		struct mkwin_window *queued = windows[i];
+
+		if(queued->evq_wake) {
+			queued->evq_wake = 0;
+			return;
+
+		}
+	}
+
 	DWORD wait_ms;
 	if(timeout_ns < 0) {
 		wait_ms = INFINITE;

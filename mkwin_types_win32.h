@@ -93,6 +93,7 @@ struct mkwin_window {
 	struct mkwin_event evq_buf[MKWIN_EVQ_SIZE];
 	uint32_t evq_head;
 	uint32_t evq_tail;
+	uint32_t evq_wake;
 
 	// Drag-and-drop (incoming files).
 	char *drop_files[MKWIN_DROP_MAX];
