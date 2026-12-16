@@ -20,6 +20,7 @@
 #include <time.h>
 #include <stdarg.h>
 #include <inttypes.h>
+#include <limits.h>
 
 // ---------------------------------------------------------------------------
 // Library state
@@ -715,8 +716,13 @@ MKWIN_API struct mkwin_window *mkwin_open(struct mkwin_window *parent, const cha
 	}
 
 	pid_t pid = getpid();
+	char hostname[HOST_NAME_MAX + 1];
 	XChangeProperty(win->dpy, win->win, win->atoms.net_wm_pid, XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&pid, 1);
-	XSetWMClientMachine(win->dpy, win->win, &(XTextProperty){ .value = (unsigned char *)"localhost", .encoding = XA_STRING, .format = 8, .nitems = 9 });
+
+	if(gethostname(hostname, sizeof(hostname)) == 0 && strcmp(hostname, "localhost") != 0) {
+		XSetWMClientMachine(win->dpy, win->win, &(XTextProperty){ .value = (unsigned char *)hostname, .encoding = XA_STRING, .format = 8, .nitems = strlen(hostname) });
+
+	}
 
 	XSelectInput(win->dpy, win->win, ExposureMask | StructureNotifyMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask | KeyPressMask | KeyReleaseMask | FocusChangeMask | PropertyChangeMask);
 
