@@ -1390,6 +1390,8 @@ MKWIN_API void mkwin_wait(struct mkwin_window *win, int64_t timeout_ns) {
 
 	}
 
+	XFlush(win->dpy); // NOTE(peter): Flushing can queue incoming events and drain the socket before ppoll.
+
 	if(XEventsQueued(win->dpy, QueuedAlready) > 0) {
 		return;
 
@@ -1407,7 +1409,6 @@ MKWIN_API void mkwin_wait(struct mkwin_window *win, int64_t timeout_ns) {
 		}
 	}
 
-	XFlush(win->dpy);
 	struct pollfd pfds[1 + MKWIN_MAX_WAIT_FDS];
 	uint32_t nfds = 0;
 	pfds[nfds].fd = ConnectionNumber(win->dpy);

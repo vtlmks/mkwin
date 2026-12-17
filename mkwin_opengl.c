@@ -72,6 +72,13 @@ static uint32_t mkwin_gl_resize(struct mkwin_gl_surface *surface, int32_t width,
 		}
 	}
 
+#ifndef _WIN32
+	if(surface->software_glx && surface->width && (surface->width != width || surface->height != height)) {
+		surface->resize_pending = 1;
+
+	}
+#endif
+
 	memset(surface->pixels, 0, bytes);
 	surface->width = width;
 	surface->height = height;
@@ -213,6 +220,9 @@ static uint32_t mkwin_gl_initialize(struct mkwin_gl_surface *surface, int32_t wi
 			}
 #else
 			char *extensions = (char *)glXQueryExtensionsString(surface->display, DefaultScreen(surface->display));
+			PFNGLXQUERYCURRENTRENDERERINTEGERMESAPROC query = (PFNGLXQUERYCURRENTRENDERERINTEGERMESAPROC)mkwin_gl_proc("glXQueryCurrentRendererIntegerMESA");
+			unsigned int accelerated;
+			surface->software_glx = strstr(extensions, "GLX_MESA_query_renderer") && query && query(GLX_RENDERER_ACCELERATED_MESA, &accelerated) && !accelerated;
 
 			PFNGLXSWAPINTERVALEXTPROC swap_interval = (PFNGLXSWAPINTERVALEXTPROC)glXGetProcAddressARB((GLubyte *)"glXSwapIntervalEXT");
 
@@ -441,6 +451,13 @@ static void mkwin_gl_flush(struct mkwin_gl_surface *surface) {
 			struct mkwin_gl_binding previous;
 
 			if(mkwin_gl_bind(surface, &previous)) {
+#ifndef _WIN32
+				if(surface->resize_pending) {
+					glXSwapBuffers(surface->display, surface->window); // NOTE(peter): Mesa software GLX updates the drawable dimensions on swap.
+					surface->resize_pending = 0;
+
+				}
+#endif
 				glBindTexture(GL_TEXTURE_2D, surface->texture);
 
 				if(surface->texture_w != surface->width || surface->texture_h != surface->height) {

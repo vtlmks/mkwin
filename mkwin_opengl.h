@@ -51,6 +51,10 @@ struct mkwin_gl_surface {
 	uint32_t gpu_frame;
 	uint32_t damage_count;
 	struct mkwin_gl_damage_rect damage[64];
+#ifndef _WIN32
+	uint8_t software_glx;
+	uint8_t resize_pending;
+#endif
 };
 
 struct mkwin_gl_binding {
